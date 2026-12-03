@@ -14,6 +14,7 @@ from typing import Any, BinaryIO
 from .batch import read_batch_logs_windowed
 from .client import WorkerClient, WorkerSessionStoppedError
 from .config import (
+    Settings,
     load_active_session,
     load_settings,
     normalize_slot,
@@ -35,6 +36,41 @@ def dispatch_bridge_action(action: str, payload: dict[str, Any]) -> Any:
     act = str(action or "").strip().lower()
     if act == "__ping__":
         return {"pong": True, "pid": os.getpid()}
+
+    if act == "refresh_endpoint":
+        slot = normalize_slot(str(payload.get("slot") or "1"))
+        sess = load_active_session(slot)
+        if not sess:
+            return {"stopped": True, "message": f"No active session for slot '{slot}'."}
+        if getattr(sess, "attached", False):
+            return {"stopped": False, "updated": False}
+        settings = load_settings()
+        try:
+            updated = WorkerClient(settings, slot=slot, caller="tui", session_override=sess)._refresh_endpoint(sess)
+        except WorkerSessionStoppedError as exc:
+            return {"stopped": True, "message": str(exc)}
+        if updated is None:
+            return {"stopped": False, "updated": False}
+        return {
+            "stopped": False,
+            "updated": True,
+            "tunnel_url": updated.tunnel_url,
+            "ts_url": updated.ts_url,
+            "base_url": updated.base_url,
+        }
+
+    if act == "down":
+        slot = normalize_slot(str(payload.get("slot") or "1"))
+        force = bool(payload.get("force", False))
+        sess = load_active_session(slot)
+        try:
+            settings = load_settings()
+        except RuntimeError:
+            if getattr(sess, "attached", False):
+                settings = Settings(kaggle_username="attached", kaggle_secret="")
+            else:
+                raise
+        return shutdown_slot(settings, slot, force=force, caller="tui")
 
     settings = load_settings()
 
@@ -66,11 +102,6 @@ def dispatch_bridge_action(action: str, payload: dict[str, Any]) -> Any:
             chain_previous_output=chain,
             wait_ready_sec=wait_sec,
         )
-
-    if act == "down":
-        slot = normalize_slot(str(payload.get("slot") or "1"))
-        force = bool(payload.get("force", False))
-        return shutdown_slot(settings, slot, force=force, caller="tui")
 
     if act == "hub_search":
         return search_kaggle_hub(
@@ -113,25 +144,6 @@ def dispatch_bridge_action(action: str, payload: dict[str, Any]) -> Any:
             local_csv_path=str(payload.get("local_csv_path") or ""),
             message=str(payload.get("message") or "Submitted via kgsh"),
         )
-
-    if act == "refresh_endpoint":
-        slot = normalize_slot(str(payload.get("slot") or "1"))
-        sess = load_active_session(slot)
-        if not sess:
-            return {"stopped": True, "message": f"No active session for slot '{slot}'."}
-        try:
-            updated = WorkerClient(settings, slot=slot, caller="tui", session_override=sess)._refresh_endpoint(sess)
-        except WorkerSessionStoppedError as exc:
-            return {"stopped": True, "message": str(exc)}
-        if updated is None:
-            return {"stopped": False, "updated": False}
-        return {
-            "stopped": False,
-            "updated": True,
-            "tunnel_url": updated.tunnel_url,
-            "ts_url": updated.ts_url,
-            "base_url": updated.base_url,
-        }
 
     if act == "batch_logs":
         slot = normalize_slot(str(payload.get("slot") or "1"))

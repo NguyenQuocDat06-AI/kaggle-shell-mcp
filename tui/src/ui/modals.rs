@@ -398,7 +398,7 @@ fn render_editor_modal(f: &mut Frame, rects: &mut UiRects, m: &EditorModalState,
                     let len = l.chars().count();
                     let mut pos = 0usize;
                     for (mi, sc, ec) in row_hits {
-                        let s = sc.min(len);
+                        let s = sc.max(pos).min(len);
                         let e = ec.min(len);
                         if s > pos {
                             spans.push(Span::styled(char_slice(l, pos, s), base_st));

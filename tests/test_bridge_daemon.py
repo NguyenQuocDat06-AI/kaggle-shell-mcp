@@ -346,3 +346,60 @@ def test_bridge_oneshot_mode_preserved(tmp_path: Path) -> None:
     assert resp["ok"] is True
     assert resp["data"]["pong"] is True
 
+
+def test_attached_session_down_and_refresh_endpoint_without_kaggle_creds(monkeypatch) -> None:
+    """Attached sessions must detach (`down`) and skip `refresh_endpoint` even without Kaggle API creds."""
+    from types import SimpleNamespace
+
+    import pytest
+
+    def fail_load_settings():
+        raise RuntimeError("Missing Kaggle credentials")
+
+    attached_sess = SimpleNamespace(
+        session_id="att_sess_1",
+        worker_token="tok_att",
+        tunnel_url="https://kkb-production.jupyter-proxy.kaggle.net/k/123/secret/proxy/8765",
+        slot="1",
+        mode="live",
+        attached=True,
+    )
+    normal_sess = SimpleNamespace(
+        session_id="norm_sess_1",
+        worker_token="tok_norm",
+        tunnel_url="https://demo.trycloudflare.com",
+        slot="2",
+        mode="live",
+        attached=False,
+    )
+
+    shutdown_calls: list[tuple[str, str, bool]] = []
+
+    def fake_shutdown_slot(settings, slot, *, force=False, caller="tui"):
+        shutdown_calls.append((settings.kaggle_username, slot, force))
+        return {"ok": True, "slot": slot, "detached": True}
+
+    monkeypatch.setattr(bridge, "load_settings", fail_load_settings)
+    monkeypatch.setattr(
+        bridge,
+        "load_active_session",
+        lambda slot: attached_sess if slot == "1" else normal_sess,
+    )
+    monkeypatch.setattr(bridge, "shutdown_slot", fake_shutdown_slot)
+
+    # 1. refresh_endpoint on attached slot returns updated=False without touching Kaggle creds
+    res_ref = bridge.dispatch_bridge_action("refresh_endpoint", {"slot": "1"})
+    assert res_ref == {"stopped": False, "updated": False}
+
+    # 2. down on attached slot falls back to Settings(kaggle_username="attached", kaggle_secret="")
+    res_down = bridge.dispatch_bridge_action("down", {"slot": "1", "force": False})
+    assert res_down == {"ok": True, "slot": "1", "detached": True}
+    assert shutdown_calls == [("attached", "1", False)]
+
+    # 3. Non-attached slot still fails closed when Kaggle credentials are missing
+    with pytest.raises(RuntimeError, match="Missing Kaggle credentials"):
+        bridge.dispatch_bridge_action("down", {"slot": "2"})
+    with pytest.raises(RuntimeError, match="Missing Kaggle credentials"):
+        bridge.dispatch_bridge_action("refresh_endpoint", {"slot": "2"})
+
+

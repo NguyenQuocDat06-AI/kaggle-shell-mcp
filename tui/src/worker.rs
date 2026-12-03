@@ -23,7 +23,8 @@ static HTML_TAG_RE: OnceLock<Regex> = OnceLock::new();
 static PROXY_PATH_RE: OnceLock<Regex> = OnceLock::new();
 static PROXY_TOKEN_QS_RE: OnceLock<Regex> = OnceLock::new();
 static IDEM_SEQ: AtomicU64 = AtomicU64::new(1);
-const MAX_TAR_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB Tar Bomb cap
+const MAX_TAR_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB in-memory Tar Bomb cap
+const MAX_STREAM_TAR_EXTRACT_BYTES: u64 = 20 * 1024 * 1024 * 1024; // 20 GiB disk-backed streaming cap
 pub const DEFAULT_CHUNK_SIZE: usize = 16 * 1024 * 1024; // 16 MiB (Cloudflare safe)
 const MAX_CHUNK_RETRIES: usize = 3;
 
@@ -71,9 +72,10 @@ impl CancelToken {
 
 /// Scrub Kaggle Jupyter proxy auth tokens (`/k/<id>/<token>` and `?token=...`) from URLs/errors.
 pub fn redact_proxy_url(text: &str) -> String {
-    let path_re = PROXY_PATH_RE.get_or_init(|| Regex::new(r"/k/([^/?#\s]+)/([^/?#\s]+)").unwrap());
-    let qs_re = PROXY_TOKEN_QS_RE
-        .get_or_init(|| Regex::new(r"(?i)([?&]token=)([^&#\s]+)").unwrap());
+    let path_re =
+        PROXY_PATH_RE.get_or_init(|| Regex::new(r#"/k/([^/?#\s"']+)/([^/?#\s"']+)"#).unwrap());
+    let qs_re =
+        PROXY_TOKEN_QS_RE.get_or_init(|| Regex::new(r#"(?i)([?&]token=)([^&#\s"']+)"#).unwrap());
     let step1 = path_re.replace_all(text, "/k/$1/***");
     qs_re.replace_all(&step1, "${1}***").into_owned()
 }
@@ -146,6 +148,15 @@ impl std::error::Error for WorkerError {}
 impl WorkerError {
     pub fn is_404(&self) -> bool {
         matches!(self, WorkerError::Http { status: 404, .. })
+    }
+    pub fn is_legacy_download_404(&self) -> bool {
+        if let WorkerError::Http { status: 404, message } = self {
+            let low = message.to_ascii_lowercase();
+            return !low.contains("remote path not found")
+                && !low.contains("unknown or expired download_id")
+                && !low.contains("download_id");
+        }
+        false
     }
     pub fn is_cancelled(&self) -> bool {
         matches!(self, WorkerError::Cancelled)
@@ -1539,7 +1550,7 @@ impl WorkerHttpClient {
             .map_err(|e| ChunkUploadErr::Other(e.into()))?;
 
         let mut offset: u64 = 0;
-        let mut total_size: u64 = 0;
+        let mut expected_total: Option<u64> = None;
         let mut mode = String::new();
         let mut safe_filename = String::new();
         let mut download_id = String::new();
@@ -1578,35 +1589,55 @@ impl WorkerHttpClient {
                         .await
                     {
                         Ok((bytes, headers)) => {
-                            if let Some(expected_sha) = headers
+                            let expected_sha = headers
                                 .get("x-chunk-sha256")
                                 .and_then(|v| v.to_str().ok())
                                 .map(|s| s.trim())
-                                .filter(|s| !s.is_empty())
-                            {
-                                let actual_sha = sha256_hex(&bytes);
-                                if !actual_sha.eq_ignore_ascii_case(expected_sha) {
-                                    last_err = Some(WorkerError::Other(format!(
-                                        "Chunk checksum mismatch at offset {} (expected {}, got {})",
-                                        offset, expected_sha, actual_sha
-                                    )));
-                                    if attempt + 1 < MAX_CHUNK_RETRIES {
-                                        let backoff = Duration::from_millis(200 * (attempt as u64 + 1));
-                                        if let Some(tok) = cancel {
-                                            tokio::select! {
-                                                biased;
-                                                _ = tok.cancelled() => return Err(ChunkUploadErr::Other(WorkerError::Cancelled.into())),
-                                                _ = tokio::time::sleep(backoff) => {}
-                                            }
-                                        } else {
-                                            tokio::time::sleep(backoff).await;
+                                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                            let Some(expected_sha) = expected_sha else {
+                                last_err = Some(WorkerError::Other(format!(
+                                    "Missing or invalid X-Chunk-Sha256 header at offset {}",
+                                    offset
+                                )));
+                                if attempt + 1 < MAX_CHUNK_RETRIES {
+                                    let backoff = Duration::from_millis(200 * (attempt as u64 + 1));
+                                    if let Some(tok) = cancel {
+                                        tokio::select! {
+                                            biased;
+                                            _ = tok.cancelled() => return Err(ChunkUploadErr::Other(WorkerError::Cancelled.into())),
+                                            _ = tokio::time::sleep(backoff) => {}
                                         }
-                                        continue;
+                                    } else {
+                                        tokio::time::sleep(backoff).await;
                                     }
-                                    return Err(ChunkUploadErr::Other(
-                                        last_err.take().unwrap().into(),
-                                    ));
+                                    continue;
                                 }
+                                return Err(ChunkUploadErr::Other(
+                                    last_err.take().unwrap().into(),
+                                ));
+                            };
+                            let actual_sha = sha256_hex(&bytes);
+                            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                                last_err = Some(WorkerError::Other(format!(
+                                    "Chunk checksum mismatch at offset {} (expected {}, got {})",
+                                    offset, expected_sha, actual_sha
+                                )));
+                                if attempt + 1 < MAX_CHUNK_RETRIES {
+                                    let backoff = Duration::from_millis(200 * (attempt as u64 + 1));
+                                    if let Some(tok) = cancel {
+                                        tokio::select! {
+                                            biased;
+                                            _ = tok.cancelled() => return Err(ChunkUploadErr::Other(WorkerError::Cancelled.into())),
+                                            _ = tokio::time::sleep(backoff) => {}
+                                        }
+                                    } else {
+                                        tokio::time::sleep(backoff).await;
+                                    }
+                                    continue;
+                                }
+                                return Err(ChunkUploadErr::Other(
+                                    last_err.take().unwrap().into(),
+                                ));
                             }
                             chunk_result = Some((bytes, headers));
                             break;
@@ -1614,7 +1645,7 @@ impl WorkerHttpClient {
                         Err(e) if e.is_cancelled() => {
                             return Err(ChunkUploadErr::Other(e.into()));
                         }
-                        Err(e) if e.is_404() && offset == 0 => {
+                        Err(e) if e.is_legacy_download_404() && offset == 0 => {
                             return Err(ChunkUploadErr::FallbackLegacy);
                         }
                         Err(e) if e.is_retryable_chunk_err() && attempt + 1 < MAX_CHUNK_RETRIES => {
@@ -1647,8 +1678,19 @@ impl WorkerHttpClient {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.trim().parse::<u64>().ok())
                 {
-                    total_size = ts;
+                    if let Some(prev) = expected_total {
+                        if ts != prev {
+                            return Err(ChunkUploadErr::Other(anyhow::anyhow!(
+                                "Remote file size changed mid-download (expected {} bytes, got {} bytes)",
+                                prev,
+                                ts
+                            )));
+                        }
+                    } else {
+                        expected_total = Some(ts);
+                    }
                 }
+                let total_size = expected_total.unwrap_or(0);
                 if download_id.is_empty() {
                     if let Some(did) = headers
                         .get("x-download-id")
@@ -1722,12 +1764,14 @@ impl WorkerHttpClient {
             let _ = out_file.sync_data();
             drop(out_file);
 
-            if total_size > 0 && offset != total_size {
-                return Err(ChunkUploadErr::Other(anyhow::anyhow!(
-                    "Incomplete download: expected {} bytes, received {} bytes",
-                    total_size,
-                    offset
-                )));
+            if let Some(exp) = expected_total {
+                if offset != exp {
+                    return Err(ChunkUploadErr::Other(anyhow::anyhow!(
+                        "Incomplete download: expected {} bytes, received {} bytes",
+                        exp,
+                        offset
+                    )));
+                }
             }
 
             let kb = (offset as f64 / 1024.0 * 10.0).round() / 10.0;
@@ -2108,7 +2152,11 @@ pub fn unpack_tar_gz_safe(tar_bytes: &[u8], dest_dir: &Path) -> Result<Vec<Strin
 
 pub fn unpack_tar_gz_file_safe(tar_path: &Path, dest_dir: &Path) -> Result<Vec<String>> {
     let file = std::fs::File::open(tar_path)?;
-    unpack_tar_gz_reader_with_limit(std::io::BufReader::new(file), dest_dir, MAX_TAR_EXTRACT_BYTES)
+    unpack_tar_gz_reader_with_limit(
+        std::io::BufReader::new(file),
+        dest_dir,
+        MAX_STREAM_TAR_EXTRACT_BYTES,
+    )
 }
 
 pub fn unpack_tar_gz_safe_with_limit(
@@ -2329,6 +2377,14 @@ mod tests {
         assert!(!scrubbed.contains("super_secret_token"));
         assert!(!scrubbed.contains("abc123"));
         assert!(scrubbed.contains("/k/1234567/***/proxy/8765/monitor?token=***"));
+
+        // Preserves closing quotes in JSON error payloads
+        let json_leaked = r#"{"url":"https://kkb.kaggle.net/k/abc12/my_tok/proxy?token=qs_tok"}"#;
+        let json_scrubbed = redact_proxy_url(json_leaked);
+        assert_eq!(
+            json_scrubbed,
+            r#"{"url":"https://kkb.kaggle.net/k/abc12/***/proxy?token=***"}"#
+        );
     }
 
     #[test]
@@ -2672,6 +2728,181 @@ mod tests {
         assert!(!std::fs::read_dir(&dl_cancel_dir)
             .unwrap()
             .any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".part")));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_chunked_pull_aborts_on_size_change_missing_sha256_and_genuine_404() {
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        #[derive(Default)]
+        struct FaultState {
+            scenario: String,
+            legacy_download_hits: usize,
+        }
+
+        let state = Arc::new(StdMutex::new(FaultState::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&state);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&st_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = hdr_str.lines();
+                    let path = lines.next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                    let mut content_len = 0usize;
+                    for ln in lines {
+                        if let Some((k, v)) = ln.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    while buf.len() < header_end + content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_len].to_vec();
+                    let req_j: Value = serde_json::from_slice(&body).unwrap_or_default();
+
+                    let (status_line, extra_hdrs, resp_body): (&str, Vec<(String, String)>, Vec<u8>) =
+                        if path == "/fs/download" {
+                            st.lock().unwrap().legacy_download_hits += 1;
+                            ("HTTP/1.1 200 OK", vec![], Vec::new())
+                        } else {
+                            let scen = st.lock().unwrap().scenario.clone();
+                            let off = req_j.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                            match scen.as_str() {
+                                "size_change" => {
+                                    let chunk = vec![b'A'; 4096];
+                                    let reported_total = if off == 0 { "8192" } else { "9000" };
+                                    let eof = if off == 0 { "false" } else { "true" };
+                                    (
+                                        "HTTP/1.1 200 OK",
+                                        vec![
+                                            ("Content-Type".into(), "application/octet-stream".into()),
+                                            ("X-Total-Size".into(), reported_total.into()),
+                                            ("X-Chunk-Sha256".into(), sha256_hex(&chunk)),
+                                            ("X-EOF".into(), eof.into()),
+                                            ("X-Mode".into(), "file".into()),
+                                            ("X-Filename".into(), "mutated.bin".into()),
+                                        ],
+                                        chunk,
+                                    )
+                                }
+                                "missing_sha" => {
+                                    let chunk = b"hello".to_vec();
+                                    (
+                                        "HTTP/1.1 200 OK",
+                                        vec![
+                                            ("Content-Type".into(), "application/octet-stream".into()),
+                                            ("X-Total-Size".into(), "5".into()),
+                                            ("X-EOF".into(), "true".into()),
+                                            ("X-Mode".into(), "file".into()),
+                                            ("X-Filename".into(), "nosha.bin".into()),
+                                        ],
+                                        chunk,
+                                    )
+                                }
+                                _ => (
+                                    "HTTP/1.1 404 Not Found",
+                                    vec![("Content-Type".into(), "application/json".into())],
+                                    b"{\"error\":\"Remote path not found: /kaggle/working/missing.bin\"}"
+                                        .to_vec(),
+                                ),
+                            }
+                        };
+
+                    let mut resp_raw = format!(
+                        "{}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        status_line,
+                        resp_body.len()
+                    );
+                    for (k, v) in extra_hdrs {
+                        resp_raw.push_str(&format!("{}: {}\r\n", k, v));
+                    }
+                    resp_raw.push_str("\r\n");
+                    let _ = sock.write_all(resp_raw.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let sess = ActiveSession {
+            session_id: "s1".into(),
+            worker_token: "tok".into(),
+            tunnel_url: format!("http://{}", addr),
+            slot: "1".into(),
+            mode: "live".into(),
+            ..Default::default()
+        };
+        let client = WorkerHttpClient::new();
+        let dir = std::env::temp_dir().join(format!("kgsh_chunk_faults_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Mid-download X-Total-Size mutation aborts and deletes .part
+        state.lock().unwrap().scenario = "size_change".into();
+        let d1 = dir.join("d1");
+        let err1 = client
+            .fs_pull_with_progress(&sess, "/kaggle/working/mutated.bin", &d1, 4096, None, None)
+            .await
+            .unwrap_err();
+        assert!(err1.to_string().contains("size changed mid-download"));
+        assert!(!d1.join("mutated.bin").exists());
+        assert!(!std::fs::read_dir(&d1)
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".part")));
+
+        // 2. Missing X-Chunk-Sha256 is rejected and deletes .part
+        state.lock().unwrap().scenario = "missing_sha".into();
+        let d2 = dir.join("d2");
+        let err2 = client
+            .fs_pull_with_progress(&sess, "/kaggle/working/nosha.bin", &d2, 4096, None, None)
+            .await
+            .unwrap_err();
+        assert!(err2.to_string().contains("X-Chunk-Sha256"));
+        assert!(!d2.join("nosha.bin").exists());
+        assert!(!std::fs::read_dir(&d2)
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".part")));
+
+        // 3. Genuine "Remote path not found" 404 returns error directly WITHOUT falling back to legacy /fs/download
+        state.lock().unwrap().scenario = "missing_file_404".into();
+        let d3 = dir.join("d3");
+        let err3 = client
+            .fs_pull_with_progress(&sess, "/kaggle/working/missing.bin", &d3, 4096, None, None)
+            .await
+            .unwrap_err();
+        assert!(err3.to_string().contains("Remote path not found"));
+        assert_eq!(state.lock().unwrap().legacy_download_hits, 0);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
