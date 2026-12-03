@@ -1,25 +1,36 @@
-"""kaggle-shell-mcp (`kgsh`) Server & CLI entrypoint exposing 13 MCP tools + TUI Cockpit & REPL."""
+"""kaggle-shell-mcp (`kgsh`) Server & CLI entrypoint exposing 14 MCP tools + TUI Cockpit & REPL."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
+import getpass
 import json
 import logging
+import os
 import subprocess
 import sys
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 try:
+    from mcp.server.mcpserver import Context
     from mcp.server.mcpserver import MCPServer as _MCPServerClass
 except ImportError:
+    from mcp.server.fastmcp import Context  # type: ignore[no-redef]
     from mcp.server.fastmcp import FastMCP as _MCPServerClass  # type: ignore[no-redef]
+from mcp.types import ToolAnnotations
 
 from . import __version__, config
 from .activity import mcp_call_span
+from .attach import attach_session, redact_proxy_url
 from .batch import build_wheelhouse, read_batch_logs_windowed, submit_offline_batch
 from .client import WorkerClient
 from .config import (
+    Settings,
     clear_active_session,
     load_active_session,
     load_all_sessions,
@@ -38,15 +49,47 @@ from .quota import fetch_quota_summary
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
+_RO_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+)
+_ADDITIVE_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+)
+_ADDITIVE_NON_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=True,
+)
+_DESTRUCTIVE_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=True,
+    openWorldHint=True,
+)
+_DESTRUCTIVE_NON_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=False,
+    openWorldHint=True,
+)
+
 mcp = _MCPServerClass(
     "kaggle-shell-mcp",
     instructions=(
-        "Control up to 2 concurrent headless Kaggle GPU sessions (`slot='1'`, `slot='2'`) or offline "
-        "Competition GPUs (`NvidiaL4x4`, `NvidiaRtxPro6000`). "
-        "Check weekly GPU/TPU allowance first via `kaggle_quota`. "
-        "Use `kaggle_up` + `term_exec` / `job_spawn` / `fs_sync` for interactive GPU sessions with internet; "
-        "use `kaggle_wheelhouse` + `kaggle_batch_run` + `kaggle_batch_logs` when competition hardware forces "
-        "`enable_internet=False`. Call `kaggle_down` when finished to preserve weekly GPU quota."
+        "Control up to 2 concurrent headless Kaggle GPU sessions (`slot='1'`, `slot='2'`), attach to "
+        "running Kaggle Interactive Notebooks (`kaggle_attach`), or run offline Competition GPUs "
+        "(`NvidiaL4x4`, `NvidiaRtxPro6000`). Check weekly GPU/TPU allowance first via `kaggle_quota`. "
+        "Use `kaggle_up` / `kaggle_attach` + `term_exec` / `job_spawn` / `fs_sync` for interactive GPU "
+        "sessions with internet; use `kaggle_wheelhouse` + `kaggle_batch_run` + `kaggle_batch_logs` when "
+        "competition hardware forces `enable_internet=False`. Call `kaggle_down` when finished to "
+        "preserve weekly GPU quota (or safely detach an attached notebook)."
     ),
 )
 
@@ -55,7 +98,38 @@ def _fmt(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
-@mcp.tool()
+def _load_settings_for_slot(slot: str) -> Settings:
+    """Load Kaggle settings, falling back cleanly for attached slots when no Kaggle API key is configured."""
+    try:
+        return load_settings()
+    except RuntimeError:
+        raw = (slot or "1").strip().lower()
+        if raw == "all":
+            all_sess = load_all_sessions()
+            if all_sess and all(s.attached for s in all_sess.values()):
+                return Settings(kaggle_username="attached", kaggle_secret="")
+        else:
+            with contextlib.suppress(ValueError):
+                sess = load_active_session(normalize_slot(raw))
+                if sess is not None and sess.attached:
+                    return Settings(kaggle_username="attached", kaggle_secret="")
+        raise
+
+
+async def _safe_report_progress(
+    ctx: Any,
+    progress: float,
+    total: float | None,
+    message: str,
+) -> None:
+    """Report MCP progress on both mcp v2 and older mcp v1 Context implementations."""
+    try:
+        await ctx.report_progress(progress, total=total, message=message)
+    except TypeError:
+        await ctx.report_progress(progress, total=total)
+
+
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def kaggle_quota() -> str:
     """Check remaining weekly Kaggle GPU & TPU quota hours, usage percentage, and reset timestamp."""
     with mcp_call_span("kaggle_quota", slot="all", summary="weekly GPU/TPU quota"):
@@ -63,8 +137,8 @@ def kaggle_quota() -> str:
         return _fmt(fetch_quota_summary(settings))
 
 
-@mcp.tool()
-def kaggle_up(
+def _kaggle_up_impl(
+    *,
     gpu: bool = True,
     accelerator: str = "NvidiaTeslaT4",
     slot: str = "1",
@@ -74,15 +148,8 @@ def kaggle_up(
     mount_models: list[str] | None = None,
     chain_previous_output: bool = False,
     wait_ready_sec: int = 240,
+    progress_cb: Callable[[float, float | None, str], None] | None = None,
 ) -> str:
-    """Provision 1 or 2 concurrent headless Kaggle GPU workers (stays alive up to 11h40m; 8h40m on TPU).
-
-    - `slot`: `'1'` (default), `'2'` for a second parallel GPU VM, or `'1,2'` to boot both GPU VMs simultaneously!
-    - `accelerator`: `'NvidiaTeslaT4'` (default 2x15GB), `'NvidiaL4'`, `'NvidiaH100'`, `'TpuV5E8'`, or `'cpu'`.
-    - `idle_timeout_min`: `0` = disabled by default; set e.g. `30` for optional idle auto-shutdown.
-    - `competition`: competition slug to attach (`competition_sources`). Note: if the competition forces internet OFF, use `kaggle_batch_run` instead.
-    - `mount_datasets` / `mount_models`: attach Kaggle Datasets or Kaggle Hub Models at `/kaggle/input`.
-    """
     with mcp_call_span("kaggle_up", slot=slot, summary=f"acc={accelerator} slot={slot}"):
         settings = load_settings()
         slots = [s.strip() for s in slot.split(",") if s.strip()] or ["1"]
@@ -97,20 +164,113 @@ def kaggle_up(
             mount_models=mount_models,
             chain_previous_output=chain_previous_output,
             wait_ready_sec=wait_ready_sec,
+            progress_cb=progress_cb,
         )
         return _fmt(res)
 
 
-def _inspect_one_slot(settings: Any, api: Any, slot_name: str) -> dict[str, Any]:
+@mcp.tool(annotations=_ADDITIVE_IDEMPOTENT_ANNOTATIONS)
+async def kaggle_up(
+    gpu: bool = True,
+    accelerator: str = "NvidiaTeslaT4",
+    slot: str = "1",
+    idle_timeout_min: int = 0,
+    competition: str = "",
+    mount_datasets: list[str] | None = None,
+    mount_models: list[str] | None = None,
+    chain_previous_output: bool = False,
+    wait_ready_sec: int = 240,
+    ctx: Context | None = None,
+) -> str:
+    """Provision 1 or 2 concurrent headless Kaggle GPU workers (stays alive up to 11h40m; 8h40m on TPU).
+
+    - `slot`: `'1'` (default), `'2'` for a second parallel GPU VM, or `'1,2'` to boot both GPU VMs simultaneously!
+    - `accelerator`: `'NvidiaTeslaT4'` (default 2x15GB), `'NvidiaL4'`, `'NvidiaH100'`, `'TpuV5E8'`, or `'cpu'`.
+    - `idle_timeout_min`: `0` = disabled by default; set e.g. `30` for optional idle auto-shutdown.
+    - `competition`: competition slug to attach (`competition_sources`). Note: if the competition forces internet OFF, use `kaggle_batch_run` instead.
+    - `mount_datasets` / `mount_models`: attach Kaggle Datasets or Kaggle Hub Models at `/kaggle/input`.
+    """
+    progress_cb: Callable[[float, float | None, str], None] | None = None
+    if ctx is not None:
+        loop = asyncio.get_running_loop()
+
+        def _report(progress: float, total: float | None, message: str) -> None:
+            with contextlib.suppress(Exception):
+                fut = asyncio.run_coroutine_threadsafe(
+                    _safe_report_progress(ctx, progress, total, message),
+                    loop,
+                )
+                fut.result(timeout=2.0)
+
+        progress_cb = _report
+
+    return await asyncio.to_thread(
+        _kaggle_up_impl,
+        gpu=gpu,
+        accelerator=accelerator,
+        slot=slot,
+        idle_timeout_min=idle_timeout_min,
+        competition=competition,
+        mount_datasets=mount_datasets,
+        mount_models=mount_models,
+        chain_previous_output=chain_previous_output,
+        wait_ready_sec=wait_ready_sec,
+        progress_cb=progress_cb,
+    )
+
+
+@mcp.tool(annotations=_ADDITIVE_IDEMPOTENT_ANNOTATIONS)
+def kaggle_attach(
+    link: str,
+    slot: str = "1",
+    force: bool = False,
+) -> str:
+    """Attach `slot` to an already-running Kaggle Interactive Notebook via its Jupyter Proxy HTTPS URL.
+
+    Starts the lightweight worker daemon on port 8765 inside a temporary Jupyter kernel (which is deleted
+    immediately afterward so your interactive notebook state stays untouched). Never deletes or pushes over
+    the notebook when `kaggle_down` is called (detaches cleanly instead).
+    """
+    with mcp_call_span("kaggle_attach", slot=slot, summary=f"attach slot={slot}"):
+        res = attach_session(link=link, slot=slot, force=force, caller="mcp")
+        return _fmt(res)
+
+
+def _inspect_one_slot(
+    settings: Settings,
+    api_getter: Callable[[], Any],
+    slot_name: str,
+) -> dict[str, Any]:
     s = normalize_slot(slot_name)
     active = load_active_session(s)
+
+    if active is not None and active.attached:
+        entry: dict[str, Any] = {
+            "slot": s,
+            "mode": active.mode,
+            "attached": True,
+            "accelerator": active.accelerator,
+            "kernel_ref": active.kernel_ref,
+            "kaggle_api_status": "ATTACHED",
+            "failure_message": "",
+            "local_session_id": active.session_id,
+            "endpoint": redact_proxy_url(active.base_url),
+        }
+        try:
+            entry["worker_live"] = WorkerClient(settings, slot=s, caller="mcp").status()
+        except Exception as exc:
+            entry["worker_connect_note"] = redact_proxy_url(str(exc))
+        return entry
+
+    api = api_getter()
     kref = active.kernel_ref if (active and active.kernel_ref) else settings.kernel_ref_for_slot(s, mode="live")
     ver_ref = f"{kref}/{active.version_number}" if (active and active.version_number) else kref
     kinfo = get_kernel_status(api, ver_ref)
 
-    entry: dict[str, Any] = {
+    entry = {
         "slot": s,
         "mode": active.mode if active else "live",
+        "attached": False,
         "accelerator": active.accelerator if active else None,
         "kernel_ref": ver_ref,
         "kaggle_api_status": kinfo["status"],
@@ -138,7 +298,7 @@ def _inspect_one_slot(settings: Any, api: Any, slot_name: str) -> dict[str, Any]
     return entry
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def kaggle_status(slot: str = "all") -> str:
     """Inspect Kaggle kernel status, Dual-T4 / multi-slot GPU telemetry, RAM, disk, and batch job states.
 
@@ -146,23 +306,33 @@ def kaggle_status(slot: str = "all") -> str:
     - `slot='1'` or `slot='2'`: inspects a specific worker slot.
     """
     with mcp_call_span("kaggle_status", slot=slot, summary=f"slot={slot}"):
-        settings = load_settings()
-        api = get_kaggle_api(settings)
+        settings = _load_settings_for_slot(slot)
+        cached_api: list[Any] = []
+
+        def _get_api() -> Any:
+            if not cached_api:
+                cached_api.append(get_kaggle_api(settings))
+            return cached_api[0]
+
         raw = (slot or "all").strip().lower()
 
         if raw != "all":
-            return _fmt(_inspect_one_slot(settings, api, raw))
+            return _fmt(_inspect_one_slot(settings, _get_api, raw))
 
         all_sessions = load_all_sessions()
         target_slots = sorted(all_sessions.keys()) if all_sessions else ["1"]
         if len(target_slots) == 1:
-            return _fmt(_inspect_one_slot(settings, api, target_slots[0]))
+            return _fmt(_inspect_one_slot(settings, _get_api, target_slots[0]))
 
-        slots_report = {s: _inspect_one_slot(settings, api, s) for s in target_slots}
+        slots_report = {s: _inspect_one_slot(settings, _get_api, s) for s in target_slots}
         running_gpu_slots = [
             s
             for s, info in slots_report.items()
-            if info.get("kaggle_api_status") in {"RUNNING", "QUEUED"} and info.get("accelerator") != "CPU"
+            if (
+                info.get("kaggle_api_status") in {"RUNNING", "QUEUED"}
+                or (info.get("attached") and bool(info.get("worker_live")))
+            )
+            and "CPU" not in str(info.get("accelerator") or "").upper()
         ]
         return _fmt(
             {
@@ -173,7 +343,7 @@ def kaggle_status(slot: str = "all") -> str:
         )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_DESTRUCTIVE_IDEMPOTENT_ANNOTATIONS)
 def kaggle_down(
     slot: str = "1",
     pull_outputs: bool = False,
@@ -182,7 +352,7 @@ def kaggle_down(
 ) -> str:
     """Gracefully stop a remote Kaggle worker (`exit 0`) to save GPU quota; pass `slot='all'` to stop all slots."""
     with mcp_call_span("kaggle_down", slot=slot, summary=f"slot={slot} pull={pull_outputs}"):
-        settings = load_settings()
+        settings = _load_settings_for_slot(slot)
         raw = (slot or "1").strip().lower()
 
         if raw == "all":
@@ -217,7 +387,7 @@ def kaggle_down(
         return _fmt(out)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_DESTRUCTIVE_NON_IDEMPOTENT_ANNOTATIONS)
 def term_exec(
     command: str,
     session: str = "default",
@@ -226,7 +396,7 @@ def term_exec(
 ) -> str:
     """Execute a bash command inside a persistent stateful PTY on Kaggle `slot` (preserves `cwd`, env, CUDA, venv)."""
     with mcp_call_span("term_exec", slot=slot, summary=command):
-        settings = load_settings()
+        settings = _load_settings_for_slot(slot)
         res = WorkerClient(settings, slot=slot, caller="mcp").term_exec(
             command=command,
             session=session,
@@ -236,7 +406,7 @@ def term_exec(
         return _fmt(res)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_DESTRUCTIVE_NON_IDEMPOTENT_ANNOTATIONS)
 def job_spawn(
     command: str,
     cwd: str = "/kaggle/working",
@@ -250,7 +420,7 @@ def job_spawn(
     - `slot`: target worker VM (`'1'` or `'2'`). Combine 2 slots x 2 GPUs to run up to 4 parallel single-GPU jobs.
     """
     with mcp_call_span("job_spawn", slot=slot, summary=f"{name or 'job'}: {command}"):
-        settings = load_settings()
+        settings = _load_settings_for_slot(slot)
         res = WorkerClient(settings, slot=slot, caller="mcp").job_spawn(
             command=command,
             cwd=cwd,
@@ -261,17 +431,17 @@ def job_spawn(
         return _fmt(res)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def job_list(slot: str = "1") -> str:
     """List all running and finished background jobs on worker `slot`."""
     with mcp_call_span("job_list", slot=slot, summary=f"slot={slot}"):
-        settings = load_settings()
+        settings = _load_settings_for_slot(slot)
         res = WorkerClient(settings, slot=slot, caller="mcp").job_list()
         res["slot"] = normalize_slot(slot)
         return _fmt(res)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def job_logs(
     job_id: str,
     tail_lines: int = 100,
@@ -280,7 +450,7 @@ def job_logs(
 ) -> str:
     """Read tail lines of a background job log on `slot` with automatic `tqdm` (`\\r`) compaction."""
     with mcp_call_span("job_logs", slot=slot, summary=f"{job_id} (tail={tail_lines})"):
-        settings = load_settings()
+        settings = _load_settings_for_slot(slot)
         res = WorkerClient(settings, slot=slot, caller="mcp").job_logs(
             job_id=job_id,
             tail_lines=tail_lines,
@@ -290,17 +460,17 @@ def job_logs(
         return _fmt(res)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_DESTRUCTIVE_IDEMPOTENT_ANNOTATIONS)
 def job_kill(job_id: str, signal: str = "SIGTERM", slot: str = "1") -> str:
     """Send `SIGTERM` or `SIGKILL` to a background job's process group on `slot` and release VRAM."""
     with mcp_call_span("job_kill", slot=slot, summary=f"{job_id} ({signal})"):
-        settings = load_settings()
+        settings = _load_settings_for_slot(slot)
         res = WorkerClient(settings, slot=slot, caller="mcp").job_kill(job_id=job_id, sig=signal)
         res["slot"] = normalize_slot(slot)
         return _fmt(res)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_DESTRUCTIVE_IDEMPOTENT_ANNOTATIONS)
 def fs_sync(
     direction: str,
     local_path: str,
@@ -309,7 +479,7 @@ def fs_sync(
 ) -> str:
     """Synchronize files or directories between local machine and Kaggle worker `slot` (`push` or `pull`)."""
     with mcp_call_span("fs_sync", slot=slot, summary=f"{direction}: {local_path} <-> {remote_path}"):
-        settings = load_settings()
+        settings = _load_settings_for_slot(slot)
         client = WorkerClient(settings, slot=slot, caller="mcp")
         mode = direction.strip().lower()
         if mode == "push":
@@ -319,7 +489,7 @@ def fs_sync(
         raise ValueError("`direction` must be 'push' or 'pull'.")
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ADDITIVE_NON_IDEMPOTENT_ANNOTATIONS)
 def kaggle_wheelhouse(
     packages: list[str],
     slug: str = "wheels",
@@ -332,7 +502,7 @@ def kaggle_wheelhouse(
         return _fmt(res)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ADDITIVE_NON_IDEMPOTENT_ANNOTATIONS)
 def kaggle_batch_run(
     command: str,
     local_path: str = "",
@@ -366,7 +536,7 @@ def kaggle_batch_run(
         return _fmt(res)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def kaggle_batch_logs(
     slot: str = "batch-1",
     kernel_ref: str = "",
@@ -492,7 +662,113 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_blogs.add_argument("--grep", default="", help="Regex filter")
     p_blogs.add_argument("--wait", type=int, default=5, help="SSE collection window seconds")
 
+    p_att = sub.add_parser(
+        "attach",
+        help="Attach to an already-running Kaggle Interactive Notebook via Jupyter proxy URL",
+    )
+    p_att.add_argument("link", help="Kaggle Jupyter Proxy HTTPS URL")
+    p_att.add_argument("-s", "--slot", default="1", help="Target slot (default: 1)")
+    p_att.add_argument("-f", "--force", action="store_true", help="Replace an existing session in this slot")
+
+    p_init = sub.add_parser("init", help="Setup wizard for Kaggle credentials (.env)")
+    p_init.add_argument("--username", default="", help="Kaggle username")
+    p_init.add_argument("--key", default="", help="Kaggle API token (KGAT_...) or legacy key")
+    p_init.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")
+
+    p_doc = sub.add_parser("doctor", help="Run 8-layer zero-GPU-cost environment & Kaggle health diagnostic")
+    p_doc.add_argument("--comp", default="", help="Optional competition slug to verify rules acceptance")
+    p_doc.add_argument("--no-net", action="store_true", help="Skip network reachability checks")
+    p_doc.add_argument("--json", action="store_true", help="Output raw JSON report")
+
+    p_setup = sub.add_parser(
+        "setup",
+        help="Configure MCP client (claude, cursor, windsurf, codex, antigravity)",
+    )
+    p_setup.add_argument("client", help="Target MCP client name (claude, cursor, windsurf, codex, antigravity)")
+    p_setup.add_argument("--dry-run", action="store_true", help="Preview changes without writing to disk")
+    p_setup.add_argument("--config", default="", help="Explicit path to target MCP config file")
+
+    p_sec = sub.add_parser("secret", help="Manage RAM-only worker secrets vault (never written to disk)")
+    p_sec.add_argument("-s", "--slot", default=None, help="Target worker slot (default: 1)")
+    sec_sub = p_sec.add_subparsers(dest="secret_cmd", required=True)
+
+    p_sec_set = sec_sub.add_parser("set", help="Store secret env vars in worker RAM vault")
+    p_sec_set.add_argument(
+        "items",
+        nargs="*",
+        help="KEY=VALUE pairs or KEY names (prompts securely via getpass/stdin when '=VALUE' omitted)",
+    )
+    p_sec_set.add_argument(
+        "--from-env",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Read secret value from local environment variable NAME (avoids shell history exposure)",
+    )
+    p_sec_set.add_argument(
+        "--stdin",
+        dest="from_stdin",
+        metavar="NAME",
+        default="",
+        help="Read a single secret value for NAME from stdin",
+    )
+    p_sec_set.add_argument("-s", "--slot", dest="sub_slot", default=None, help="Target worker slot (default: 1)")
+
+    p_sec_list = sec_sub.add_parser("list", help="List secret key names stored in worker RAM vault (never values)")
+    p_sec_list.add_argument("-s", "--slot", dest="sub_slot", default=None, help="Target worker slot (default: 1)")
+
+    p_sec_clear = sec_sub.add_parser("clear", help="Clear specific secret keys (or all if omitted)")
+    p_sec_clear.add_argument("names", nargs="*", help="Secret key names to remove (omit to clear all)")
+    p_sec_clear.add_argument("-s", "--slot", dest="sub_slot", default=None, help="Target worker slot (default: 1)")
+
     return parser
+
+
+def _collect_secret_set_map(args: argparse.Namespace) -> dict[str, str]:
+    """Build {NAME: VALUE} map from --from-env, --stdin, KEY (getpass/stdin), or KEY=VALUE items."""
+    secrets_map: dict[str, str] = {}
+
+    for env_name in args.from_env:
+        name = str(env_name or "").strip()
+        if not name:
+            raise ValueError("--from-env requires a non-empty variable name.")
+        val = os.environ.get(name)
+        if val is None or val == "":
+            raise ValueError(f"Local environment variable '{name}' is unset or empty.")
+        secrets_map[name] = val
+
+    if args.from_stdin:
+        name = str(args.from_stdin).strip()
+        if not name:
+            raise ValueError("--stdin requires a non-empty variable name.")
+        val = sys.stdin.read().rstrip("\r\n")
+        if not val:
+            raise ValueError(f"No value read from stdin for secret '{name}'.")
+        secrets_map[name] = val
+
+    for item in args.items:
+        raw = str(item)
+        if "=" in raw:
+            name, val = raw.split("=", 1)
+            name = name.strip()
+            if not name:
+                raise ValueError("Secret name must not be empty.")
+            secrets_map[name] = val
+        else:
+            name = raw.strip()
+            if not name:
+                raise ValueError("Secret name must not be empty.")
+            if sys.stdin.isatty():
+                val = getpass.getpass(f"Secret value for {name}: ")
+            else:
+                val = sys.stdin.readline().rstrip("\r\n")
+            if not val:
+                raise ValueError(f"No value provided for secret '{name}'.")
+            secrets_map[name] = val
+
+    if not secrets_map:
+        raise ValueError("Provide KEY=VALUE, KEY, --from-env NAME, or --stdin NAME.")
+    return secrets_map
 
 
 def _run_cli(argv: list[str]) -> None:
@@ -527,7 +803,7 @@ def _run_cli(argv: list[str]) -> None:
 
         sys.exit(
             run_interactive_shell(
-                settings=load_settings(),
+                settings=_load_settings_for_slot(args.slot),
                 slot=args.slot,
                 session=args.session,
                 timeout_sec=float(args.timeout),
@@ -544,7 +820,7 @@ def _run_cli(argv: list[str]) -> None:
     elif args.cmd == "up":
         acc = "cpu" if args.no_gpu else args.acc
         print(
-            kaggle_up(
+            _kaggle_up_impl(
                 gpu=not args.no_gpu,
                 accelerator=acc,
                 slot=args.slot,
@@ -556,12 +832,72 @@ def _run_cli(argv: list[str]) -> None:
                 wait_ready_sec=args.wait,
             )
         )
+    elif args.cmd == "attach":
+        res = attach_session(link=args.link, slot=args.slot, force=args.force, caller="cli")
+        print(_fmt(res))
+    elif args.cmd == "init":
+        from .onboarding import run_init_wizard
+
+        res = run_init_wizard(
+            non_interactive=args.non_interactive,
+            username=args.username,
+            key=args.key,
+        )
+        print(_fmt(res))
+        if isinstance(res, dict) and res.get("ok") is False:
+            sys.exit(1)
+    elif args.cmd == "doctor":
+        from .onboarding import format_doctor_report, run_doctor
+
+        try:
+            settings: Settings | None = load_settings()
+        except Exception:
+            settings = None
+        report = run_doctor(
+            settings,
+            check_network=not args.no_net,
+            competition=args.comp,
+        )
+        if args.json:
+            print(_fmt(report))
+        else:
+            print(format_doctor_report(report))
+    elif args.cmd == "setup":
+        from .onboarding import run_setup_mcp
+
+        cfg_path = Path(args.config).expanduser() if args.config else None
+        res = run_setup_mcp(
+            args.client,
+            dry_run=args.dry_run,
+            config_path=cfg_path,
+        )
+        print(_fmt(res))
+        if isinstance(res, dict) and res.get("ok") is False:
+            sys.exit(1)
+    elif args.cmd == "secret":
+        target_slot = args.sub_slot or args.slot or "1"
+        client = WorkerClient(_load_settings_for_slot(target_slot), slot=target_slot, caller="cli")
+        if args.secret_cmd == "set":
+            secrets_map = _collect_secret_set_map(args)
+            try:
+                res = client.secrets_set(secrets_map)
+            except Exception as exc:
+                safe_err = str(exc)
+                for secret_val in secrets_map.values():
+                    if secret_val:
+                        safe_err = safe_err.replace(secret_val, "***REDACTED***")
+                raise RuntimeError(redact_proxy_url(safe_err)) from None
+            print(_fmt(res))
+        elif args.secret_cmd == "list":
+            print(_fmt(client.secrets_list()))
+        elif args.secret_cmd == "clear":
+            print(_fmt(client.secrets_clear(args.names or None)))
     elif args.cmd == "status":
         print(kaggle_status(slot=args.slot))
     elif args.cmd == "down":
         print(kaggle_down(slot=args.slot, pull_outputs=args.pull, local_output_dir=args.out, force=args.force))
     elif args.cmd == "exec":
-        res = WorkerClient(load_settings(), slot=args.slot, caller="cli").term_exec(
+        res = WorkerClient(_load_settings_for_slot(args.slot), slot=args.slot, caller="cli").term_exec(
             command=args.command,
             session=args.session,
             timeout_sec=float(args.timeout),
@@ -574,7 +910,7 @@ def _run_cli(argv: list[str]) -> None:
             sys.exit(int(res.get("exit_code") or 0))
         print(_fmt(res))
     elif args.cmd == "spawn":
-        res = WorkerClient(load_settings(), slot=args.slot, caller="cli").job_spawn(
+        res = WorkerClient(_load_settings_for_slot(args.slot), slot=args.slot, caller="cli").job_spawn(
             command=args.command,
             cwd=args.cwd,
             name=args.name,
@@ -588,7 +924,7 @@ def _run_cli(argv: list[str]) -> None:
         if args.follow:
             from .repl import stream_job_logs
 
-            sys.exit(stream_job_logs(load_settings(), job_id=args.job_id, slot=args.slot))
+            sys.exit(stream_job_logs(_load_settings_for_slot(args.slot), job_id=args.job_id, slot=args.slot))
         print(job_logs(job_id=args.job_id, tail_lines=args.tail, grep=args.grep, slot=args.slot))
     elif args.cmd == "kill":
         print(job_kill(job_id=args.job_id, signal=args.signal, slot=args.slot))

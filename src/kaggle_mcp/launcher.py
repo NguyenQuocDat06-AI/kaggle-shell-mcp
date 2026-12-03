@@ -9,13 +9,16 @@ import secrets
 import shutil
 import sys
 import tempfile
+import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from .accelerators import resolve_accelerator
 from .activity import record_local_activity
+from .attach import redact_proxy_url
 from .config import (
     STATE_DIR,
     ActiveSession,
@@ -100,6 +103,75 @@ def validate_push_response(push_resp: Any) -> int | None:
     return int(ver) if ver is not None else None
 
 
+def _parse_nested_rpc_error(exc: Exception) -> tuple[list[int], list[str], list[str], str]:
+    """Extract nested Google RPC JSON codes, statuses, and messages from Kaggle SDK exceptions."""
+    raw_parts: list[str] = []
+    for candidate in (
+        str(exc),
+        getattr(exc, "body", None),
+        getattr(getattr(exc, "response", None), "text", None),
+    ):
+        if isinstance(candidate, bytes):
+            text = candidate.decode("utf-8", errors="replace").strip()
+        elif isinstance(candidate, str):
+            text = candidate.strip()
+        else:
+            text = ""
+        if text and text not in raw_parts:
+            raw_parts.append(text)
+
+    codes: list[int] = []
+    statuses: list[str] = []
+    messages: list[str] = []
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            code_val = obj.get("code")
+            if isinstance(code_val, int):
+                codes.append(code_val)
+            elif isinstance(code_val, str) and code_val.isdigit():
+                codes.append(int(code_val))
+            status_val = obj.get("status")
+            if isinstance(status_val, str) and status_val.strip():
+                statuses.append(status_val.strip().upper())
+            msg_val = obj.get("message")
+            if isinstance(msg_val, str) and msg_val.strip():
+                messages.append(msg_val.strip())
+                # Some Google RPC payloads embed a JSON string inside `message`
+                if "{" in msg_val and "}" in msg_val:
+                    _try_parse_json(msg_val)
+            for key in ("error", "errors", "details"):
+                if key in obj:
+                    _walk(obj[key])
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+
+    def _try_parse_json(blob: str) -> None:
+        s = blob.strip()
+        parsed_any = False
+        if s.startswith(("{", "[")):
+            try:
+                _walk(json.loads(s))
+                parsed_any = True
+            except Exception:
+                pass
+        if not parsed_any:
+            start = s.find("{")
+            end = s.rfind("}")
+            if start != -1 and end > start:
+                try:
+                    _walk(json.loads(s[start : end + 1]))
+                except Exception:
+                    pass
+
+    for part in raw_parts:
+        _try_parse_json(part)
+
+    combined = " | ".join(raw_parts + statuses + messages)
+    return codes, statuses, messages, combined
+
+
 def get_kernel_status(api: Any, kernel_ref: str) -> dict[str, str]:
     """Return normalized {'status': ..., 'failure_message': ...} for a Kaggle kernel."""
     try:
@@ -111,10 +183,21 @@ def get_kernel_status(api: Any, kernel_ref: str) -> dict[str, str]:
         return {"status": name, "failure_message": str(failure)}
     except Exception as exc:
         msg = str(exc)
-        low = msg.lower()
-        if "404" in msg or "notfound" in low or "not found" in low or "cannot access kernel" in low:
+        codes, statuses, messages, combined = _parse_nested_rpc_error(exc)
+        low = combined.lower()
+        if (
+            "404" in combined
+            or 404 in codes
+            or 5 in codes
+            or "NOT_FOUND" in statuses
+            or "notfound" in low
+            or "not found" in low
+            or "cannot access kernel" in low
+            or ("kernels.get" in low and "denied" in low)
+        ):
             return {"status": "NOT_CREATED_YET", "failure_message": ""}
-        return {"status": "UNKNOWN", "failure_message": msg}
+        best_msg = messages[-1] if messages else msg
+        return {"status": "UNKNOWN", "failure_message": best_msg}
 
 
 def wait_for_kernel_terminal(api: Any, kernel_ref: str, timeout_sec: float = 60.0) -> str:
@@ -278,6 +361,18 @@ def build_bootstrap_bundle(
     return bundle_dir
 
 
+def _emit_progress(
+    progress_cb: Callable[[float, float | None, str], None] | None,
+    progress: float,
+    total: float | None,
+    message: str,
+) -> None:
+    if progress_cb is None:
+        return
+    with contextlib.suppress(Exception):
+        progress_cb(progress, total, message)
+
+
 def launch_worker(
     settings: Settings,
     gpu: bool = True,
@@ -291,6 +386,7 @@ def launch_worker(
     accelerator: str | None = None,
     competition: str | list[str] | None = None,
     mount_models: list[str] | None = None,
+    progress_cb: Callable[[float, float | None, str], None] | None = None,
 ) -> dict[str, Any]:
     """Start or reuse a headless Kaggle worker in `slot` (supports parallel multi-slot GPU runs)."""
     s = normalize_slot(slot)
@@ -298,6 +394,34 @@ def launch_worker(
     kernel_ref = settings.kernel_ref_for_slot(s, mode="live")
     state_ds_ref = settings.state_dataset_ref_for_slot(s)
     comp_list = normalize_str_list(competition)
+
+    existing = load_active_session(s)
+    if existing and existing.attached:
+        if not force_new and existing.base_url:
+            ping = probe_worker_ping(existing.base_url, existing.session_id)
+            if ping:
+                _emit_progress(
+                    progress_cb,
+                    100.0,
+                    100.0,
+                    f"[slot={s}] Reused attached notebook worker ({existing.accelerator})",
+                )
+                return {
+                    "slot": s,
+                    "attached": True,
+                    "reused_existing": True,
+                    "session_id": existing.session_id,
+                    "kernel_ref": existing.kernel_ref,
+                    "accelerator": existing.accelerator,
+                    "endpoint": redact_proxy_url(existing.base_url),
+                    "uptime_sec": ping.get("uptime_sec"),
+                }
+        raise RuntimeError(
+            f"Slot '{s}' is attached to an interactive Kaggle Notebook ({existing.kernel_ref}). "
+            f"Refusing to push a managed worker over an attached slot; call `kaggle_down(slot='{s}')` "
+            "to detach first or choose another slot (e.g. slot='2')."
+        )
+
     api = get_kaggle_api(settings)
 
     session_id = ""
@@ -306,11 +430,16 @@ def launch_worker(
     created_at = time.time()
     resumed_provisioning = False
 
-    existing = load_active_session(s)
     if existing and existing.mode == "live" and not force_new:
         if existing.base_url:
             ping = probe_worker_ping(existing.base_url, existing.session_id)
             if ping:
+                _emit_progress(
+                    progress_cb,
+                    100.0,
+                    100.0,
+                    f"[slot={s}] Reused live worker ({existing.accelerator})",
+                )
                 return {
                     "slot": s,
                     "reused_existing": True,
@@ -329,8 +458,20 @@ def launch_worker(
                 version_number = existing.version_number
                 created_at = existing.created_at
                 resumed_provisioning = True
+                _emit_progress(
+                    progress_cb,
+                    20.0,
+                    100.0,
+                    f"[slot={s}] Resuming wait for provisioning kernel {kernel_ref} ({kinfo['status']})",
+                )
 
     if not resumed_provisioning:
+        _emit_progress(
+            progress_cb,
+            5.0,
+            100.0,
+            f"[slot={s}] Ensuring handshake dataset & pushing {kernel_ref} ({acc_spec.label})",
+        )
         ensure_state_dataset(api, settings, slot=s)
 
         session_id = secrets.token_hex(12)
@@ -383,14 +524,30 @@ def launch_worker(
             status="provisioning",
         )
         save_active_session(provisioning_sess, slot=s)
+        _emit_progress(
+            progress_cb,
+            15.0,
+            100.0,
+            f"[slot={s}] Pushed {kernel_ref} v{version_number}; waiting for Kaggle VM tunnel",
+        )
 
-    deadline = time.monotonic() + max(30, int(wait_ready_sec))
+    total_wait = max(30, int(wait_ready_sec))
+    wait_start = time.monotonic()
+    deadline = wait_start + total_wait
     last_kstatus = "PUSHED"
 
     while time.monotonic() < deadline:
         time.sleep(6.0)
         kinfo = get_kernel_status(api, kernel_ref)
         last_kstatus = kinfo["status"]
+        elapsed = max(0.0, time.monotonic() - wait_start)
+        pct = min(95.0, round(20.0 + 75.0 * (elapsed / total_wait), 1))
+        _emit_progress(
+            progress_cb,
+            pct,
+            100.0,
+            f"[slot={s}] Kernel status={last_kstatus} ({int(elapsed)}s/{total_wait}s)",
+        )
 
         if last_kstatus in {"ERROR", "CANCELLED", "CANCEL_ACKNOWLEDGED"}:
             clear_active_session(s)
@@ -442,6 +599,12 @@ def launch_worker(
                     f"Slot '{s}' LIVE ({acc_spec.label})",
                     detail=active.base_url,
                 )
+                _emit_progress(
+                    progress_cb,
+                    100.0,
+                    100.0,
+                    f"[slot={s}] Worker LIVE ({acc_spec.label})",
+                )
                 return {
                     "slot": s,
                     "reused_existing": resumed_provisioning,
@@ -475,17 +638,38 @@ def launch_worker(
 def launch_workers_multi(
     settings: Settings,
     slots: list[str],
+    *,
+    progress_cb: Callable[[float, float | None, str], None] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Launch multiple Kaggle worker slots concurrently (e.g. slots=['1', '2'] for 2 parallel GPU VMs)."""
     norm_slots = [normalize_slot(s) for s in slots]
     if len(norm_slots) == 1:
+        if progress_cb is not None:
+            return launch_worker(settings, slot=norm_slots[0], progress_cb=progress_cb, **kwargs)
         return launch_worker(settings, slot=norm_slots[0], **kwargs)
 
     results: dict[str, Any] = {}
     errors: dict[str, str] = {}
+    cb_lock = threading.Lock()
+    slot_progress = {s: 0.0 for s in norm_slots}
+
+    def _slot_progress_cb(target_slot: str) -> Callable[[float, float | None, str], None] | None:
+        if progress_cb is None:
+            return None
+
+        def _wrapped(progress: float, total: float | None, message: str) -> None:
+            with cb_lock:
+                slot_progress[target_slot] = float(progress)
+                avg = round(sum(slot_progress.values()) / max(1, len(norm_slots)), 1)
+                _emit_progress(progress_cb, avg, total if total is not None else 100.0, message)
+
+        return _wrapped
 
     def _run_one(target_slot: str) -> tuple[str, dict[str, Any]]:
+        slot_cb = _slot_progress_cb(target_slot)
+        if slot_cb is not None:
+            return target_slot, launch_worker(settings, slot=target_slot, progress_cb=slot_cb, **kwargs)
         return target_slot, launch_worker(settings, slot=target_slot, **kwargs)
 
     with ThreadPoolExecutor(max_workers=min(4, len(norm_slots))) as pool:
@@ -517,9 +701,14 @@ def pull_kernel_outputs(
     kernel_ref: str = "",
     wait_complete_sec: float = 0.0,
 ) -> list[str]:
-    api = get_kaggle_api(settings)
     s = normalize_slot(slot)
     sess = load_active_session(s)
+    if not kernel_ref and sess and sess.attached:
+        raise RuntimeError(
+            f"Slot '{s}' is attached to an interactive Kaggle Notebook; "
+            "use fs_sync(direction='pull') instead of Kaggle kernel output pull."
+        )
+    api = get_kaggle_api(settings)
     raw_ref = kernel_ref or (sess.kernel_ref if sess and sess.kernel_ref else settings.kernel_ref_for_slot(s))
     target_ref = strip_kernel_version(raw_ref)
 
@@ -561,6 +750,31 @@ def shutdown_slot(
         "stopped": False,
         "shutdown_sent": False,
     }
+
+    # Attached interactive Kaggle notebooks: detach only (NEVER delete user's Kaggle kernel!)
+    if sess is not None and sess.attached:
+        out["attached"] = True
+        try:
+            client = WorkerClient(settings, slot=s, caller=caller)
+            out["worker_response"] = client.shutdown()
+            out["shutdown_sent"] = True
+        except Exception as exc:
+            out["shutdown_note"] = redact_proxy_url(str(exc))
+        if pull_outputs:
+            out["pull_outputs_note"] = (
+                "Skipped Kaggle kernel output pull for attached notebook; "
+                "use fs_sync(direction='pull') before detaching."
+            )
+        clear_active_session(s)
+        out["stopped"] = True
+        out["detached"] = True
+        record_local_activity(
+            s,
+            caller,
+            "detach",
+            f"Detached slot '{s}' from interactive notebook ({sess.kernel_ref})",
+        )
+        return out
 
     dest = (
         Path(local_output_dir or "./kaggle_outputs")
