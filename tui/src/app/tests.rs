@@ -779,4 +779,346 @@ use tokio::sync::mpsc;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn test_v11_file_editor_undo_redo_bounded_and_dirty_restore() {
+        let dir = std::env::temp_dir().join(format!("kgsh_ed_undo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let bridge = PythonBridge::discover(None);
+        let mut app = App::new(dir.clone(), "1".into(), bridge, tx);
+
+        let local_f = dir.join("undo_demo.py");
+        std::fs::write(&local_f, "x = 1\n").unwrap();
+        app.open_local_file_editor(local_f);
+
+        // Type 'a', 'b', Enter, Tab
+        app.handle_key(ke(KeyCode::End, KeyModifiers::NONE));
+        app.handle_key(ke(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_key(ke(KeyCode::Char('b'), KeyModifiers::NONE));
+        app.handle_key(ke(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(ke(KeyCode::Tab, KeyModifiers::NONE));
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.lines, vec!["x = 1ab", "    "]);
+            assert!(m.dirty);
+            assert_eq!(m.undo_stack.len(), 4);
+        }
+
+        // Ctrl+Z undoes Tab -> Enter -> 'b' -> 'a' and restores dirty=false!
+        app.handle_key(ke(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.lines, vec!["x = 1ab", ""]);
+            assert_eq!(m.redo_stack.len(), 1);
+        }
+        app.handle_key(ke(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        app.handle_key(ke(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        app.handle_key(ke(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.lines, vec!["x = 1"]);
+            assert!(!m.dirty);
+            assert_eq!(m.redo_stack.len(), 4);
+        }
+
+        // Ctrl+Y redoes 'a', Ctrl+Shift+Z redoes 'b'
+        app.handle_key(ke(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.lines, vec!["x = 1a"]);
+            assert!(m.dirty);
+        }
+        app.handle_key(ke(KeyCode::Char('Z'), KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.lines, vec!["x = 1ab"]);
+        }
+
+        // Save (Ctrl+S) marks prior history dirty so undoing past save sets dirty=true
+        app.handle_key(ke(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert!(!m.dirty);
+        }
+        app.handle_key(ke(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert!(m.dirty);
+            assert_eq!(m.lines, vec!["x = 1a"]);
+        }
+
+        // Bounded history: 120 edits must cap undo_stack at MAX_UNDO_HISTORY (100)
+        for _ in 0..120 {
+            app.handle_key(ke(KeyCode::Char('q'), KeyModifiers::NONE));
+        }
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.undo_stack.len(), MAX_UNDO_HISTORY);
+            assert!(m.redo_stack.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_v11_file_editor_incremental_find_unicode_safe_and_esc_keeps_editor() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = std::env::temp_dir().join(format!("kgsh_ed_find_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let bridge = PythonBridge::discover(None);
+        let mut app = App::new(dir.clone(), "1".into(), bridge, tx);
+
+        // Includes Turkish İ (expands UTF-8 length on lowercase!), Vietnamese, CJK, and repeated targets
+        app.modal = Some(Modal::FileEditor(EditorModalState {
+            is_local: false,
+            is_new: false,
+            path: TextField::new("/kaggle/working/unicode.py"),
+            lines: vec![
+                "İstanbul Tiếng Việt 日本語 alpha".into(),
+                "beta tiếng việt gamma".into(),
+                "ALPHA end Tiếng Việt".into(),
+            ],
+            dirty: true,
+            ..Default::default()
+        }));
+
+        // Ctrl+F opens find bar without closing editor
+        app.handle_key(ke(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Some(Modal::FileEditor(ref m)) if m.find_open));
+
+        // Type "alpha" incrementally -> finds both "alpha" (row 0) and "ALPHA" (row 2) without panicking on İ
+        for ch in "alpha".chars() {
+            app.handle_key(ke(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.find_matches.len(), 2);
+            assert_eq!(m.find_idx, 0);
+            assert_eq!(m.cur_row, 0);
+        }
+
+        // Render with find bar open & highlighted matches
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Find:"));
+        assert!(screen.contains("[1/2]"));
+
+        // Enter / F3 advances to next match (row 2), wraps around, Shift+F3 steps back
+        app.handle_key(ke(KeyCode::Enter, KeyModifiers::NONE));
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.find_idx, 1);
+            assert_eq!(m.cur_row, 2);
+        }
+        app.handle_key(ke(KeyCode::F(3), KeyModifiers::NONE));
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.find_idx, 0);
+            assert_eq!(m.cur_row, 0);
+        }
+        app.handle_key(ke(KeyCode::F(3), KeyModifiers::SHIFT));
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.find_idx, 1);
+            assert_eq!(m.cur_row, 2);
+        }
+
+        // Esc closes ONLY the find bar — editor stays open and confirm_discard stays false!
+        app.handle_key(ke(KeyCode::Esc, KeyModifiers::NONE));
+        match &app.modal {
+            Some(Modal::FileEditor(m)) => {
+                assert!(!m.find_open);
+                assert!(!m.confirm_discard);
+                assert!(m.dirty);
+            }
+            _ => panic!("Esc while find_open must NOT close FileEditor"),
+        }
+
+        // F3 still works after closing find bar
+        app.handle_key(ke(KeyCode::F(3), KeyModifiers::NONE));
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.find_idx, 0);
+            assert_eq!(m.cur_row, 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_v11_file_editor_unicode_width_cursor_vietnamese_and_cjk() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        // NFD decomposed Vietnamese: "tie\u{0302}\u{0301}ng" = 7 chars, 5 visual cols
+        let nfd_vi = "tie\u{0302}\u{0301}ng";
+        assert_eq!(nfd_vi.chars().count(), 7);
+        assert_eq!(display_width_up_to(nfd_vi, 7), 5);
+        assert_eq!(display_width_up_to(nfd_vi, 5), 3); // "tie\u{0302}\u{0301}" = 3 cols
+
+        // CJK wide chars: "日本語ab" = 5 chars, 8 visual cols (2+2+2+1+1)
+        let cjk = "日本語ab";
+        assert_eq!(display_width_up_to(cjk, 2), 4);
+        assert_eq!(display_width_up_to(cjk, 3), 6);
+        assert_eq!(display_width_up_to(cjk, 5), 8);
+        assert_eq!(visual_col_to_char_idx(cjk, 4), 2);
+        assert_eq!(visual_col_to_char_idx(cjk, 6), 3);
+        assert_eq!(visual_col_to_char_idx(cjk, 7), 4);
+
+        // Render FileEditor with cursor after "日本語" (char_col=3 -> visual width 6!)
+        let dir = std::env::temp_dir().join(format!("kgsh_ed_uni_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let bridge = PythonBridge::discover(None);
+        let mut app = App::new(dir.clone(), "1".into(), bridge, tx);
+        app.modal = Some(Modal::FileEditor(EditorModalState {
+            is_local: true,
+            is_new: false,
+            path: TextField::new("notes.txt"),
+            lines: vec![cjk.into(), nfd_vi.into()],
+            cur_row: 0,
+            cur_col: 3, // right after "日本語"
+            ..Default::default()
+        }));
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        let code_x = app.rects.editor_code_rect.x;
+        // Visual cursor MUST be at code_x + 6 (NOT code_x + 3!)
+        assert_eq!(pos.x, code_x + 6);
+
+        // Mouse click at visual col 4 on row 0 ("日本語ab") maps to char_col = 2 (after "日本")
+        let body = app.rects.editor_body_rect;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: code_x + 4,
+            row: body.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        if let Some(Modal::FileEditor(ref m)) = app.modal {
+            assert_eq!(m.cur_row, 0);
+            assert_eq!(m.cur_col, 2);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_v11_attached_badge_renders_in_header_remote_pane_and_workers_modal() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = std::env::temp_dir().join(format!("kgsh_att_ui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let bridge = PythonBridge::discover(None);
+        let mut app = App::new(dir.clone(), "1".into(), bridge, tx);
+        app.sessions.insert(
+            "1".into(),
+            ActiveSession {
+                session_id: "att_1".into(),
+                worker_token: "tok".into(),
+                tunnel_url: "https://kkb-production.jupyter-proxy.kaggle.net/k/999/secret/proxy/8765".into(),
+                slot: "1".into(),
+                mode: "live".into(),
+                accelerator: "NvidiaTeslaT4".into(),
+                attached: true,
+                ..Default::default()
+            },
+        );
+        app.handle_msg(AppMsg::MonitorOk {
+            slot: "1".into(),
+            rtt_ms: 18.0,
+            payload: MonitorPayload::default(),
+        });
+        assert!(app.status_line.contains("[ATTACHED]"));
+
+        // Cockpit header + DualFiles remote title + Workers modal all render [ATTACHED]
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let cockpit_txt: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(cockpit_txt.contains("[ATTACHED]"));
+
+        app.apply_preset(Preset::DualFiles);
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let files_txt: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(files_txt.contains("slot=1 [ATTACHED]"));
+
+        app.open_workers_modal(0);
+        app.handle_msg(AppMsg::ClusterRows(vec![ClusterRow {
+            slot: "1".into(),
+            mode: "live".into(),
+            attached: true,
+            accelerator: "NvidiaTeslaT4".into(),
+            state: "ONLINE".into(),
+            compute: "CPU 5%".into(),
+            ram: "2.0/30.0G".into(),
+            jobs: "0 run / 0".into(),
+            drain: "notebook".into(),
+            rtt: "18 ms".into(),
+        }]));
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let workers_txt: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(workers_txt.contains("[ATTACHED]"));
+        assert!(workers_txt.contains("notebook"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_v11_transfer_progress_display_and_esc_cancel() {
+        use crate::worker::CancelToken;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = std::env::temp_dir().join(format!("kgsh_tr_ui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let bridge = PythonBridge::discover(None);
+        let mut app = App::new(dir.clone(), "1".into(), bridge, tx);
+        app.input_focus = InputFocus::None;
+
+        let tid = app.begin_task("Push weights.pt");
+        let cancel = CancelToken::new();
+        app.active_transfers.push(ActiveTransfer {
+            task_id: tid,
+            label: "Push weights.pt".into(),
+            is_push: true,
+            bytes_done: 0,
+            bytes_total: 0,
+        });
+        app.transfer_cancels.insert(tid, cancel.clone());
+
+        // Progress message updates MB & %
+        app.handle_msg(AppMsg::TransferProgress {
+            task_id: tid,
+            bytes_done: 50 * 1024 * 1024,
+            bytes_total: 100 * 1024 * 1024,
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let screen: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("50.0/100.0MB (50%)") || screen.contains("50.0/100.0 MB (50%)"));
+        assert!(screen.contains("Esc cancel"));
+
+        // Pressing Esc in NAV mode cancels the active transfer token!
+        assert!(!cancel.is_cancelled());
+        app.handle_key(ke(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(cancel.is_cancelled());
+
+        // TransferCancelled cleans up active_transfers and active_tasks
+        app.handle_msg(AppMsg::TransferCancelled {
+            task_id: tid,
+            msg: "Cancelled Push weights.pt".into(),
+        });
+        assert!(app.active_transfers.is_empty());
+        assert!(app.active_tasks.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 

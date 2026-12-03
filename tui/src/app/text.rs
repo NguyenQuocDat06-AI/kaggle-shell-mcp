@@ -1,6 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::VecDeque;
+use unicode_width::UnicodeWidthStr;
 
 use super::paste_clipboard;
+
+pub const MAX_UNDO_HISTORY: usize = 100;
 
 #[derive(Debug, Clone, Default)]
 pub struct TextField {
@@ -45,6 +49,27 @@ pub(super) fn next_word_idx(s: &str, col: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// Visual terminal column width of the first `char_col` characters in `s`,
+/// accurately accounting for Vietnamese combining diacritics (width 0) and CJK wide chars (width 2).
+pub fn display_width_up_to(s: &str, char_col: usize) -> usize {
+    let byte_end = char_to_byte(s, char_col);
+    UnicodeWidthStr::width(&s[..byte_end])
+}
+
+/// Convert a visual terminal column offset (e.g. from mouse click) into the nearest `char` index in `s`.
+pub fn visual_col_to_char_idx(s: &str, target_visual_col: usize) -> usize {
+    let mut best = 0usize;
+    for (ci, (bi, ch)) in s.char_indices().enumerate() {
+        let w = UnicodeWidthStr::width(&s[..bi + ch.len_utf8()]);
+        if w <= target_visual_col {
+            best = ci + 1;
+        } else {
+            break;
+        }
+    }
+    best
 }
 
 impl TextField {
@@ -304,6 +329,14 @@ pub(super) fn char_to_byte(s: &str, char_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorSnapshot {
+    pub lines: Vec<String>,
+    pub cur_row: usize,
+    pub cur_col: usize,
+    pub dirty: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EditorModalState {
     pub is_local: bool,
@@ -320,6 +353,12 @@ pub struct EditorModalState {
     pub confirm_discard: bool,
     pub saving: bool,
     pub readonly_reason: String,
+    pub undo_stack: VecDeque<EditorSnapshot>,
+    pub redo_stack: VecDeque<EditorSnapshot>,
+    pub find_open: bool,
+    pub find_query: TextField,
+    pub find_matches: Vec<(usize, usize, usize)>,
+    pub find_idx: usize,
 }
 
 impl EditorModalState {
@@ -330,6 +369,217 @@ impl EditorModalState {
         let r = row.min(self.lines.len() - 1);
         let c = col.min(self.lines[r].chars().count());
         (r, c)
+    }
+
+    pub fn push_undo_snapshot(&mut self) {
+        let snap = EditorSnapshot {
+            lines: self.lines.clone(),
+            cur_row: self.cur_row,
+            cur_col: self.cur_col,
+            dirty: self.dirty,
+        };
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(snap);
+        self.redo_stack.clear();
+    }
+
+    pub fn mark_history_dirty_after_save(&mut self) {
+        for snap in &mut self.undo_stack {
+            snap.dirty = true;
+        }
+        for snap in &mut self.redo_stack {
+            snap.dirty = true;
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        let cur = EditorSnapshot {
+            lines: self.lines.clone(),
+            cur_row: self.cur_row,
+            cur_col: self.cur_col,
+            dirty: self.dirty,
+        };
+        if self.redo_stack.len() >= MAX_UNDO_HISTORY {
+            self.redo_stack.pop_front();
+        }
+        self.redo_stack.push_back(cur);
+        self.lines = if prev.lines.is_empty() {
+            vec![String::new()]
+        } else {
+            prev.lines
+        };
+        let (r, c) = self.clamp_pos(prev.cur_row, prev.cur_col);
+        self.cur_row = r;
+        self.cur_col = c;
+        self.dirty = prev.dirty;
+        self.sel_anchor = None;
+        self.confirm_discard = false;
+        self.scroll_row = self.scroll_row.min(self.lines.len().saturating_sub(1));
+        if !self.find_query.value.is_empty() {
+            self.recompute_find_matches();
+        }
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop_back() else {
+            return false;
+        };
+        let cur = EditorSnapshot {
+            lines: self.lines.clone(),
+            cur_row: self.cur_row,
+            cur_col: self.cur_col,
+            dirty: self.dirty,
+        };
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(cur);
+        self.lines = if next.lines.is_empty() {
+            vec![String::new()]
+        } else {
+            next.lines
+        };
+        let (r, c) = self.clamp_pos(next.cur_row, next.cur_col);
+        self.cur_row = r;
+        self.cur_col = c;
+        self.dirty = next.dirty;
+        self.sel_anchor = None;
+        self.confirm_discard = false;
+        self.scroll_row = self.scroll_row.min(self.lines.len().saturating_sub(1));
+        if !self.find_query.value.is_empty() {
+            self.recompute_find_matches();
+        }
+        true
+    }
+
+    /// Recompute case-insensitive matches across `self.lines` using char-index mapping
+    /// so Unicode case-folding length changes (e.g. `İ`, `ß`, Vietnamese) never panic.
+    pub fn recompute_find_matches(&mut self) {
+        self.find_matches.clear();
+        let q_chars: Vec<char> = self
+            .find_query
+            .value
+            .chars()
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        if q_chars.is_empty() {
+            self.find_idx = 0;
+            return;
+        }
+        let qlen = q_chars.len();
+        for (row, line) in self.lines.iter().enumerate() {
+            let mut lowered: Vec<(usize, char)> = Vec::new();
+            for (ci, ch) in line.chars().enumerate() {
+                for lc in ch.to_lowercase() {
+                    lowered.push((ci, lc));
+                }
+            }
+            if lowered.len() < qlen {
+                continue;
+            }
+            let mut i = 0;
+            while i + qlen <= lowered.len() {
+                if lowered[i..i + qlen]
+                    .iter()
+                    .zip(q_chars.iter())
+                    .all(|((_, lc), qc)| lc == qc)
+                {
+                    let start_col = lowered[i].0;
+                    let end_col = lowered[i + qlen - 1].0 + 1;
+                    self.find_matches.push((row, start_col, end_col));
+                    i += qlen;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if self.find_matches.is_empty() || self.find_idx >= self.find_matches.len() {
+            self.find_idx = 0;
+        }
+    }
+
+    pub fn jump_to_find_match(&mut self, idx: usize) {
+        let Some(&(row, start_col, _end_col)) = self.find_matches.get(idx) else {
+            return;
+        };
+        self.find_idx = idx;
+        let (r, c) = self.clamp_pos(row, start_col);
+        self.cur_row = r;
+        self.cur_col = c;
+        self.sel_anchor = None;
+    }
+
+    pub fn find_jump_nearest(&mut self) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let pos = (self.cur_row, self.cur_col);
+        let idx = self
+            .find_matches
+            .iter()
+            .position(|&(r, sc, _)| (r, sc) >= pos)
+            .unwrap_or(0);
+        self.jump_to_find_match(idx);
+    }
+
+    pub fn find_next(&mut self) -> bool {
+        if self.find_matches.is_empty() && !self.find_query.value.is_empty() {
+            self.recompute_find_matches();
+        }
+        if self.find_matches.is_empty() {
+            return false;
+        }
+        let cur = (self.cur_row, self.cur_col);
+        let next_idx = if self
+            .find_matches
+            .get(self.find_idx)
+            .map(|&(r, sc, _)| (r, sc) == cur)
+            .unwrap_or(false)
+        {
+            (self.find_idx + 1) % self.find_matches.len()
+        } else {
+            self.find_matches
+                .iter()
+                .position(|&(r, sc, _)| (r, sc) > cur)
+                .unwrap_or(0)
+        };
+        self.jump_to_find_match(next_idx);
+        true
+    }
+
+    pub fn find_prev(&mut self) -> bool {
+        if self.find_matches.is_empty() && !self.find_query.value.is_empty() {
+            self.recompute_find_matches();
+        }
+        if self.find_matches.is_empty() {
+            return false;
+        }
+        let cur = (self.cur_row, self.cur_col);
+        let prev_idx = if self
+            .find_matches
+            .get(self.find_idx)
+            .map(|&(r, sc, _)| (r, sc) == cur)
+            .unwrap_or(false)
+        {
+            if self.find_idx == 0 {
+                self.find_matches.len() - 1
+            } else {
+                self.find_idx - 1
+            }
+        } else {
+            self.find_matches
+                .iter()
+                .rposition(|&(r, sc, _)| (r, sc) < cur)
+                .unwrap_or(self.find_matches.len() - 1)
+        };
+        self.jump_to_find_match(prev_idx);
+        true
     }
 
     pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
@@ -467,4 +717,3 @@ pub(super) fn editor_delete(m: &mut EditorModalState) {
         m.lines[m.cur_row].push_str(&next);
     }
 }
-

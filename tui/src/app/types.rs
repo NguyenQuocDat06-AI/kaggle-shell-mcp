@@ -489,6 +489,7 @@ pub struct PreviewDrawerState {
 pub struct ClusterRow {
     pub slot: String,
     pub mode: String,
+    pub attached: bool,
     pub accelerator: String,
     pub state: String,
     pub compute: String,
@@ -784,6 +785,15 @@ pub enum AppMsg {
         refresh_remote: bool,
         refresh_local: bool,
     },
+    TransferProgress {
+        task_id: u64,
+        bytes_done: u64,
+        bytes_total: u64,
+    },
+    TransferCancelled {
+        task_id: u64,
+        msg: String,
+    },
     HubSearchDone(Vec<HubItem>),
     HubInspectDone(HubDetail),
     HubLogsDone(String),
@@ -823,5 +833,14 @@ pub struct RunningExec {
     pub started_at: Instant,
     pub live_output: String,
     pub worker_has_live: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveTransfer {
+    pub task_id: u64,
+    pub label: String,
+    pub is_push: bool,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
 }
 

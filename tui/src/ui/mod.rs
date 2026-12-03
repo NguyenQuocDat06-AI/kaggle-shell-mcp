@@ -13,11 +13,11 @@ use modals::render_modal;
 use panes::{render_pane, render_preview_drawer};
 
 use crate::app::{
-    current_unix_sec, ensure_scroll, filtered_palette_items, fmt_bytes, App, EditorModalState,
-    InputFocus, Modal, PaletteModalState, PaneKind, PathActionKind, PathActionModalState, Preset,
-    PublishDatasetModalState, SelectionKind, Side, SmartInspectModalState, SpawnJobModalState,
-    SortMode, SubmitCompModalState, SyncModalState, TextField, UiRects, WorkersModalState,
-    ACCELERATORS, HUB_CATEGORIES, SWAP_PANE_OPTIONS,
+    current_unix_sec, display_width_up_to, ensure_scroll, filtered_palette_items, fmt_bytes, App,
+    EditorModalState, InputFocus, Modal, PaletteModalState, PaneKind, PathActionKind,
+    PathActionModalState, Preset, PublishDatasetModalState, SelectionKind, Side,
+    SmartInspectModalState, SpawnJobModalState, SortMode, SubmitCompModalState, SyncModalState,
+    TextField, UiRects, WorkersModalState, ACCELERATORS, HUB_CATEGORIES, SWAP_PANE_OPTIONS,
 };
 use crate::file_icons::{
     du_micro_bar, file_badge, fmt_mtime, highlight_preview_line, truncate_end, truncate_middle,
@@ -262,7 +262,9 @@ fn render_top_nav(f: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    let acc = app.active_session().map(|s| s.accelerator).unwrap_or_else(|| "idle".into());
+    let active_sess = app.active_session();
+    let is_attached = active_sess.as_ref().map(|s| s.attached).unwrap_or(false);
+    let acc = active_sess.map(|s| s.accelerator).unwrap_or_else(|| "idle".into());
     let dot_col = if app.is_online { OK } else { WARN };
     let rtt = app.rtt_ms.map(|r| format!(" {:.0}ms", r)).unwrap_or_default();
     let gpu_q = app
@@ -270,8 +272,9 @@ fn render_top_nav(f: &mut Frame, app: &mut App, area: Rect) {
         .as_ref()
         .map(|q| format!(" · GPU {:.1}h", q.gpu.remaining_hours))
         .unwrap_or_default();
+    let attached_badge = if is_attached { " [ATTACHED]" } else { "" };
     let worker_txt = format!("slot={} {}{}{}", app.current_slot, acc, rtt, gpu_q);
-    let worker_full_w = 2 + worker_txt.chars().count() as u16; // "● " + worker_txt
+    let worker_full_w = 2 + worker_txt.chars().count() as u16 + attached_badge.chars().count() as u16; // "● " + worker_txt + badge
     let mouse_lbl = if app.mouse_capture { "F8 Select" } else { "F8 Mouse:OFF" };
     let mouse_w = mouse_lbl.chars().count() as u16;
     let actions_w = 3 + 10 + 2 + mouse_w + 2 + 2 + 2 + 1; // " │ F5 Workers  <mouse_lbl>  ^K  ?"
@@ -285,6 +288,12 @@ fn render_top_nav(f: &mut Frame, app: &mut App, area: Rect) {
         app.rects.nav_workers = Rect::new(x, y, worker_full_w, 1);
         spans.push(Span::styled("● ", Style::default().fg(dot_col)));
         spans.push(Span::styled(worker_txt, Style::default().fg(TEXT)));
+        if is_attached {
+            spans.push(Span::styled(
+                attached_badge,
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ));
+        }
         x = x.saturating_add(worker_full_w);
 
         spans.push(Span::styled(" │ ", Style::default().fg(BORDER)));
@@ -312,6 +321,12 @@ fn render_top_nav(f: &mut Frame, app: &mut App, area: Rect) {
         app.rects.nav_workers = Rect::new(x, y, worker_full_w, 1);
         spans.push(Span::styled("● ", Style::default().fg(dot_col)));
         spans.push(Span::styled(worker_txt, Style::default().fg(TEXT)));
+        if is_attached {
+            spans.push(Span::styled(
+                attached_badge,
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ));
+        }
         app.rects.nav_help = Rect::default();
     } else {
         app.rects.nav_workers = Rect::default();
@@ -411,12 +426,34 @@ fn render_slim_telemetry(f: &mut Frame, app: &App, area: Rect) {
         sp_spans.push(Span::styled(SPARK[idx].to_string(), Style::default().fg(col)));
     }
     f.render_widget(Paragraph::new(Line::from(sp_spans)).style(Style::default().bg(BG)), cols[0]);
+    let status_right = if let Some(tr) = app.active_transfers.last() {
+        let dir_lbl = if tr.is_push { "PUSH" } else { "PULL" };
+        if tr.bytes_total > 0 {
+            let pct = ((tr.bytes_done as f64 / tr.bytes_total as f64) * 100.0).clamp(0.0, 100.0);
+            format!(
+                "  {} {} {:.1}/{:.1} MB ({:.0}%) · Esc cancel",
+                dir_lbl,
+                truncate_end(&tr.label, 18),
+                tr.bytes_done as f64 / (1024.0 * 1024.0),
+                tr.bytes_total as f64 / (1024.0 * 1024.0),
+                pct
+            )
+        } else {
+            format!("  {} {} · Esc cancel", dir_lbl, truncate_end(&tr.label, 22))
+        }
+    } else {
+        format!("  {}", app.status_line)
+    };
+    let status_col = if !app.active_transfers.is_empty() {
+        ACCENT
+    } else if app.is_online {
+        OK
+    } else {
+        WARN
+    };
     f.render_widget(
-        Paragraph::new(Span::styled(
-            format!("  {}", app.status_line),
-            Style::default().fg(if app.is_online { OK } else { WARN }),
-        ))
-        .style(Style::default().bg(BG)),
+        Paragraph::new(Span::styled(status_right, Style::default().fg(status_col)))
+            .style(Style::default().bg(BG)),
         cols[1],
     );
 
@@ -446,7 +483,38 @@ fn render_footer(f: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    if let Some((_, lbl)) = app.active_tasks.last() {
+    if let Some(tr) = app.active_transfers.last().cloned() {
+        let spin = SPINNER[(app.frame_tick as usize) % SPINNER.len()];
+        let tag = if tr.bytes_total > 0 {
+            let pct = ((tr.bytes_done as f64 / tr.bytes_total as f64) * 100.0).clamp(0.0, 100.0);
+            format!(
+                "· {} {} {:.1}/{:.1}MB ({:.0}%) ",
+                spin,
+                truncate_end(&tr.label, 14),
+                tr.bytes_done as f64 / (1024.0 * 1024.0),
+                tr.bytes_total as f64 / (1024.0 * 1024.0),
+                pct
+            )
+        } else {
+            format!("· {} {} ", spin, truncate_end(&tr.label, 18))
+        };
+        let w = tag.chars().count() as u16;
+        if x + w + 3 < max_x {
+            spans.push(Span::styled(tag, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
+            x = x.saturating_add(w);
+        }
+        key_hint_btn(
+            &mut app.rects,
+            &mut spans,
+            &mut x,
+            y,
+            max_x,
+            "foot-cancel-transfer",
+            "Esc",
+            "cancel",
+            WARN,
+        );
+    } else if let Some((_, lbl)) = app.active_tasks.last() {
         let spin = SPINNER[(app.frame_tick as usize) % SPINNER.len()];
         let tag = format!("· {} {} ", spin, truncate_end(lbl, 16));
         let w = tag.chars().count() as u16;
@@ -1190,6 +1258,7 @@ mod tests {
                 crate::app::ClusterRow {
                     slot: "1".into(),
                     mode: "live".into(),
+                    attached: false,
                     accelerator: "NvidiaTeslaT4".into(),
                     state: "ONLINE".into(),
                     compute: "2xT4 24.1/30G".into(),
@@ -1201,6 +1270,7 @@ mod tests {
                 crate::app::ClusterRow {
                     slot: "2".into(),
                     mode: "live".into(),
+                    attached: false,
                     accelerator: "NvidiaTeslaT4".into(),
                     state: "ONLINE".into(),
                     compute: "2xT4 14.0/30G".into(),

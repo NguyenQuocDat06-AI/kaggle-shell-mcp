@@ -185,6 +185,7 @@ async fn main() -> Result<()> {
         }
     }
 
+    app.bridge.shutdown().await;
     restore_terminal();
     Ok(())
 }

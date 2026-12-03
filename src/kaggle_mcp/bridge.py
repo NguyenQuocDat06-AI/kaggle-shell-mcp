@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import io
 import json
+import os
+import signal
 import sys
-from typing import Any
+from typing import Any, BinaryIO
 
 from .batch import read_batch_logs_windowed
 from .client import WorkerClient, WorkerSessionStoppedError
@@ -30,6 +33,9 @@ from .quota import fetch_quota_summary
 def dispatch_bridge_action(action: str, payload: dict[str, Any]) -> Any:
     """Execute a Kaggle platform action cleanly and return a JSON-serializable result."""
     act = str(action or "").strip().lower()
+    if act == "__ping__":
+        return {"pong": True, "pid": os.getpid()}
+
     settings = load_settings()
 
     if act == "quota":
@@ -139,13 +145,125 @@ def dispatch_bridge_action(action: str, payload: dict[str, Any]) -> Any:
     raise ValueError(f"Unknown bridge action: {action!r}")
 
 
+def _set_parent_death_signal() -> bool:
+    """Ask Linux kernel to SIGTERM us when parent exits; returns False if parent already died."""
+    if not sys.platform.startswith("linux"):
+        return True
+    orig_ppid = os.getppid()
+    try:
+        libc = ctypes.CDLL(None)
+        pr_set_pdeathsig = 1
+        libc.prctl(pr_set_pdeathsig, int(signal.SIGTERM))
+    except Exception:
+        return True
+    return os.getppid() == orig_ppid
+
+
+def _detach_rpc_stdout() -> io.RawIOBase:
+    """Duplicate fd 1 for raw NDJSON RPC output and redirect fd 1 -> fd 2 (stderr)."""
+    with contextlib.suppress(Exception):
+        sys.stdout.flush()
+    with contextlib.suppress(Exception):
+        sys.stderr.flush()
+    rpc_fd = os.dup(1)
+    with contextlib.suppress(OSError):
+        os.set_inheritable(rpc_fd, False)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    return os.fdopen(rpc_fd, "wb", buffering=0)
+
+
+def _write_all(stream: Any, data: bytes) -> None:
+    """Write every byte in `data` to an unbuffered or buffered binary stream."""
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = stream.write(view[written:])
+        if not n:
+            raise BrokenPipeError("RPC stdout closed before full frame was written")
+        written += n
+    flush = getattr(stream, "flush", None)
+    if callable(flush):
+        flush()
+
+
+def run_daemon(
+    in_stream: BinaryIO | None = None,
+    out_stream: Any | None = None,
+    *,
+    detach_fds: bool = True,
+) -> int:
+    """Run persistent NDJSON-RPC loop reading one JSON request per line until stdin EOF."""
+    own_out = False
+    if out_stream is not None:
+        rpc_out = out_stream
+    elif detach_fds:
+        if not _set_parent_death_signal():
+            return 0
+        if hasattr(signal, "SIGTERM"):
+            with contextlib.suppress(Exception):
+                signal.signal(signal.SIGTERM, lambda *_args: os._exit(0))
+        rpc_out = _detach_rpc_stdout()
+        own_out = True
+    else:
+        rpc_out = sys.stdout.buffer
+
+    stdin_bin = in_stream if in_stream is not None else sys.stdin.buffer
+    try:
+        while True:
+            try:
+                raw_line = stdin_bin.readline()
+            except OSError:
+                break
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+
+            req_id: Any = None
+            try:
+                req = json.loads(line)
+                if not isinstance(req, dict):
+                    raise ValueError("Bridge daemon request must be a JSON object.")
+                req_id = req.get("id")
+                action = req.get("action")
+                if not isinstance(action, str) or not action.strip():
+                    raise ValueError("Bridge daemon request missing non-empty 'action'.")
+                payload = req.get("payload")
+                if payload is None:
+                    payload = {}
+                elif not isinstance(payload, dict):
+                    raise ValueError("Bridge daemon 'payload' must be a JSON object.")
+                data = dispatch_bridge_action(action, payload)
+                resp: dict[str, Any] = {"id": req_id, "ok": True, "data": data}
+                encoded = (json.dumps(resp, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+            except Exception as exc:
+                err_resp = {"id": req_id, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                encoded = (json.dumps(err_resp, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+
+            try:
+                _write_all(rpc_out, encoded)
+            except (BrokenPipeError, OSError):
+                break
+        return 0
+    finally:
+        if own_out:
+            with contextlib.suppress(OSError):
+                rpc_out.close()
+
+
 def main(argv: list[str] | None = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    if args and args[0] == "--daemon":
+        return run_daemon()
+
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    args = argv if argv is not None else sys.argv[1:]
     if not args:
         sys.stdout.write(json.dumps({"ok": False, "error": "Missing bridge action"}, ensure_ascii=True) + "\n")
         return 2
@@ -180,4 +298,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    _is_daemon = len(sys.argv) > 1 and sys.argv[1] == "--daemon"
+    _rc = main()
+    if _is_daemon:
+        with contextlib.suppress(Exception):
+            sys.stderr.flush()
+        os._exit(_rc)
+    raise SystemExit(_rc)

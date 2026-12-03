@@ -1,9 +1,11 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bridge::RefreshEndpointRes;
+use crate::worker::{CancelToken, WorkerError, DEFAULT_CHUNK_SIZE};
 use super::*;
 
 const EDITOR_MAX_BYTES: usize = 262_144; // 256 KB safe editor cap
@@ -852,14 +854,41 @@ impl App {
         } else {
             format!("Pull {}", remote_path.rsplit('/').next().unwrap_or("files"))
         };
-        let tid = self.begin_task(label);
+        let tid = self.begin_task(label.clone());
+        let cancel = CancelToken::new();
+        self.active_transfers.push(ActiveTransfer {
+            task_id: tid,
+            label: label.clone(),
+            is_push,
+            bytes_done: 0,
+            bytes_total: 0,
+        });
+        self.transfer_cancels.insert(tid, cancel.clone());
         let http = self.http.clone();
         let tx = self.tx.clone();
+        let prog_tx = self.tx.clone();
+        let progress = Arc::new(move |bytes_done: u64, bytes_total: u64| {
+            let _ = prog_tx.send(AppMsg::TransferProgress {
+                task_id: tid,
+                bytes_done,
+                bytes_total,
+            });
+        });
         let slot = self.current_slot.clone();
         self.conduit.trigger_tx("fs_sync", &slot, &local_path);
         tokio::spawn(async move {
             if is_push {
-                match http.fs_push(&sess, Path::new(&local_path), &remote_path).await {
+                match http
+                    .fs_push_with_progress(
+                        &sess,
+                        Path::new(&local_path),
+                        &remote_path,
+                        DEFAULT_CHUNK_SIZE,
+                        Some(progress),
+                        Some(cancel),
+                    )
+                    .await
+                {
                     Ok((cnt, kb)) => {
                         let _ = tx.send(AppMsg::SyncDone {
                             msg: format!("Pushed {} items ({:.1} KB) -> {}", cnt, kb, remote_path),
@@ -867,18 +896,42 @@ impl App {
                             refresh_local: false,
                         });
                     }
+                    Err(e) if e.downcast_ref::<WorkerError>().map(|w| w.is_cancelled()).unwrap_or(false) => {
+                        let _ = tx.send(AppMsg::TransferCancelled {
+                            task_id: tid,
+                            msg: format!("Cancelled {}", label),
+                        });
+                        return;
+                    }
                     Err(e) => {
                         let _ = tx.send(AppMsg::Toast { text: format!("Push failed: {}", e), is_err: true });
                     }
                 }
             } else {
-                match http.fs_pull(&sess, &remote_path, Path::new(&local_path)).await {
+                match http
+                    .fs_pull_with_progress(
+                        &sess,
+                        &remote_path,
+                        Path::new(&local_path),
+                        DEFAULT_CHUNK_SIZE,
+                        Some(progress),
+                        Some(cancel),
+                    )
+                    .await
+                {
                     Ok((cnt, kb, dest)) => {
                         let _ = tx.send(AppMsg::SyncDone {
                             msg: format!("Pulled {} files ({:.1} KB) -> {}", cnt, kb, dest.display()),
                             refresh_remote: false,
                             refresh_local: true,
                         });
+                    }
+                    Err(e) if e.downcast_ref::<WorkerError>().map(|w| w.is_cancelled()).unwrap_or(false) => {
+                        let _ = tx.send(AppMsg::TransferCancelled {
+                            task_id: tid,
+                            msg: format!("Cancelled {}", label),
+                        });
+                        return;
                     }
                     Err(e) => {
                         let _ = tx.send(AppMsg::Toast { text: format!("Pull failed: {}", e), is_err: true });
@@ -940,6 +993,7 @@ impl App {
                 let h = http.clone();
                 set.spawn(async move {
                     let mode = sess.mode.clone();
+                    let attached = sess.attached;
                     let acc = sess.accelerator.clone();
                     if mode != "live" || sess.base_url().is_empty() {
                         let st_lbl = if mode == "batch" {
@@ -954,6 +1008,7 @@ impl App {
                         return ClusterRow {
                             slot,
                             mode: mode.clone(),
+                            attached,
                             accelerator: acc,
                             state: st_lbl,
                             compute: "--".into(),
@@ -978,10 +1033,15 @@ impl App {
                             let run_cnt = p.jobs.iter().filter(|j| j.status == "running").count();
                             let jobs = format!("{} run / {}", run_cnt, p.jobs.len());
                             let drain_s = st.remaining_before_drain_sec.max(0.0) as u64;
-                            let drain = format!("{}h{:02}m", drain_s / 3600, (drain_s % 3600) / 60);
+                            let drain = if attached {
+                                "notebook".into()
+                            } else {
+                                format!("{}h{:02}m", drain_s / 3600, (drain_s % 3600) / 60)
+                            };
                             ClusterRow {
                                 slot,
                                 mode,
+                                attached,
                                 accelerator: acc,
                                 state: "ONLINE".into(),
                                 compute,
@@ -994,6 +1054,7 @@ impl App {
                         Err(e) => ClusterRow {
                             slot,
                             mode,
+                            attached,
                             accelerator: acc,
                             state: format!("ERR ({})", e.to_string().chars().take(14).collect::<String>()),
                             compute: "--".into(),

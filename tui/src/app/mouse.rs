@@ -33,9 +33,10 @@ impl App {
                             self.editor_mouse_selecting = false;
                             if let Some(Modal::FileEditor(ref mut m)) = self.modal {
                                 m.focus_path = true;
+                                m.find_open = false;
                                 m.sel_anchor = None;
                                 let col = x.saturating_sub(path_rect.x + 23) as usize;
-                                let clamped = col.min(m.path.value.chars().count());
+                                let clamped = visual_col_to_char_idx(&m.path.value, col);
                                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                                     if m.path.sel_anchor.is_none() {
                                         m.path.sel_anchor = Some(m.path.cursor);
@@ -48,10 +49,21 @@ impl App {
                         } else if rect_contains(body_rect, x, y) {
                             if let Some(Modal::FileEditor(ref mut m)) = self.modal {
                                 m.focus_path = false;
+                                m.find_open = false;
                                 let rel_y = y.saturating_sub(body_rect.y) as usize;
                                 let raw_row = m.scroll_row + rel_y;
                                 let rel_x = x.saturating_sub(code_rect.x) as usize;
-                                let (r, c) = m.clamp_pos(raw_row, rel_x);
+                                let clamped_row = if m.lines.is_empty() {
+                                    0
+                                } else {
+                                    raw_row.min(m.lines.len() - 1)
+                                };
+                                let char_col = m
+                                    .lines
+                                    .get(clamped_row)
+                                    .map(|l| visual_col_to_char_idx(l, rel_x))
+                                    .unwrap_or(0);
+                                let (r, c) = m.clamp_pos(clamped_row, char_col);
                                 if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                                     if m.sel_anchor.is_none() {
                                         m.sel_anchor = Some((m.cur_row, m.cur_col));
@@ -96,7 +108,17 @@ impl App {
                                     code_rect.x
                                 };
                                 let rel_x = cx.saturating_sub(code_rect.x) as usize;
-                                let (r, c) = m.clamp_pos(raw_row, rel_x);
+                                let clamped_row = if m.lines.is_empty() {
+                                    0
+                                } else {
+                                    raw_row.min(m.lines.len() - 1)
+                                };
+                                let char_col = m
+                                    .lines
+                                    .get(clamped_row)
+                                    .map(|l| visual_col_to_char_idx(l, rel_x))
+                                    .unwrap_or(0);
+                                let (r, c) = m.clamp_pos(clamped_row, char_col);
                                 m.cur_row = r;
                                 m.cur_col = c;
                             }
@@ -666,6 +688,9 @@ impl App {
             "foot-shell-input" => self.input_focus = InputFocus::ShellPrompt,
             "foot-shell-copy" => self.copy_shell_latest(),
             "foot-shell-stop" => self.interrupt_running_exec(),
+            "foot-cancel-transfer" => {
+                self.cancel_active_transfers();
+            }
             "foot-run-file" => self.spawn_run_remote_file(self.active_side),
             "logs-kill-job" => {
                 if !self.selected_job_id.is_empty() {
