@@ -137,6 +137,15 @@ def test_worker_client_fs_404_fallbacks(
         client.proc_kill(1)
     assert len(cmds) == 8
 
+    # Secrets Vault methods fail closed on legacy HTTP 404 (never fall back to PTY)
+    with pytest.raises(RuntimeError, match="Secrets Vault"):
+        client.secrets_set({"HF_TOKEN": "hf_secret_never_leaks_123"})
+    with pytest.raises(RuntimeError, match="Secrets Vault"):
+        client.secrets_list()
+    with pytest.raises(RuntimeError, match="Secrets Vault"):
+        client.secrets_clear()
+    assert len(cmds) == 8
+
 
 def test_sync_pack_filters_secrets_and_unpack_enforces_traversal_and_size_caps(
     tmp_path: Path,

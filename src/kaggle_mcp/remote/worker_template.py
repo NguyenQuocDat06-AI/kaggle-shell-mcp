@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import base64
 import csv
+import errno
 import fcntl
 import fnmatch
 import gzip
+import hashlib
 import hmac
 import io
 import json
@@ -21,6 +23,7 @@ import re
 import select
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -28,6 +31,7 @@ import tarfile
 import termios
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -40,14 +44,15 @@ BOOTSTRAP_CONFIG_B64 = "__BOOTSTRAP_CONFIG_B64__"
 CFG = json.loads(base64.b64decode(BOOTSTRAP_CONFIG_B64.encode("ascii")).decode("utf-8"))
 SESSION_ID: str = CFG["session_id"]
 WORKER_TOKEN: str = CFG["worker_token"]
-KAGGLE_USERNAME: str = CFG["kaggle_username"]
-KAGGLE_SECRET: str = CFG["kaggle_secret"]
-STATE_DATASET_REF: str = CFG["state_dataset_ref"]
-TS_AUTHKEY: str = CFG.get("ts_authkey", "")
-TS_HOSTNAME: str = CFG.get("ts_hostname", "kaggle-mcp-worker")
+ATTACHED: bool = bool(CFG.get("attached", False))
+KAGGLE_USERNAME: str = str(CFG.get("kaggle_username", ""))
+KAGGLE_SECRET: str = str(CFG.get("kaggle_secret", ""))
+STATE_DATASET_REF: str = str(CFG.get("state_dataset_ref", ""))
+TS_AUTHKEY: str = str(CFG.get("ts_authkey", ""))
+TS_HOSTNAME: str = str(CFG.get("ts_hostname", "kaggle-mcp-worker"))
 IDLE_TIMEOUT_SEC: int = int(CFG.get("idle_timeout_sec", 0))
-MAX_LIFETIME_SEC: int = int(CFG.get("max_lifetime_sec", 42000))  # 11h40m
-DRAIN_AT_SEC: int = int(CFG.get("drain_at_sec", 41700))          # 11h35m
+MAX_LIFETIME_SEC: int = int(CFG.get("max_lifetime_sec", 10**9 if ATTACHED else 42000))  # 11h40m
+DRAIN_AT_SEC: int = int(CFG.get("drain_at_sec", 10**9 if ATTACHED else 41700))          # 11h35m
 RPC_PORT: int = int(CFG.get("rpc_port", 8765))
 
 WORKING_DIR = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path.cwd()
@@ -237,11 +242,167 @@ _SCRUBBED_SECRET_ENV_KEYS = ("KAGGLE_API_TOKEN", "KAGGLE_KEY", "TS_AUTHKEY")
 _PUBLISH_LOCK = threading.Lock()
 
 
+class SecretsVault:
+    """Thread-safe RAM-only secrets store with longest-first automatic output redaction."""
+
+    NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+    PROTECTED_NAMES = frozenset(
+        {
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TERM",
+            "PS1",
+            "IFS",
+            "ENV",
+            "BASH_ENV",
+            "PROMPT_COMMAND",
+            "CDPATH",
+            "GLOBIGNORE",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PYTHONHOME",
+            "PYTHONINSPECT",
+            "PYTHONUSERBASE",
+            "PYTHONCOERCECLOCALE",
+            "PYTHONBREAKPOINT",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "PWD",
+            "OLDPWD",
+            "KAGGLE_API_TOKEN",
+            "KAGGLE_KEY",
+            "KAGGLE_USERNAME",
+            "TS_AUTHKEY",
+            "WORKER_TOKEN",
+            "KGSH_JOB_ID",
+        }
+    )
+    PROTECTED_PREFIXES = ("LD_", "BASH_FUNC_")
+    MIN_REDACT_LEN = 6
+    MAX_VALUE_LEN = 65536
+    MAX_SECRETS = 256
+    PLACEHOLDER = "***REDACTED***"
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._secrets: dict[str, str] = {}
+        self._pattern: re.Pattern[str] | None = None
+        self._version: int = 0
+
+    def __repr__(self) -> str:
+        with self._lock:
+            return f"<SecretsVault keys={len(self._secrets)}>"
+
+    @classmethod
+    def validate_name(cls, name: str) -> str:
+        if not isinstance(name, str) or not cls.NAME_RE.fullmatch(name):
+            raise ValueError(
+                f"Invalid secret name {name!r}: must match [A-Za-z_][A-Za-z0-9_]* (1-128 chars)."
+            )
+        upper = name.upper()
+        if upper in cls.PROTECTED_NAMES or any(upper.startswith(p) for p in cls.PROTECTED_PREFIXES):
+            raise PermissionError(f"Refused to override protected system variable: {name}")
+        return name
+
+    def _rebuild_pattern_locked(self) -> None:
+        candidates: set[str] = set()
+        for val in self._secrets.values():
+            if len(val) >= self.MIN_REDACT_LEN:
+                candidates.add(val)
+            stripped = val.strip()
+            if len(stripped) >= self.MIN_REDACT_LEN:
+                candidates.add(stripped)
+        if not candidates:
+            self._pattern = None
+            return
+        ordered = sorted(candidates, key=len, reverse=True)
+        self._pattern = re.compile("|".join(re.escape(v) for v in ordered))
+
+    def set_many(self, secrets_map: dict[str, str]) -> list[str]:
+        if not isinstance(secrets_map, dict) or not secrets_map:
+            raise ValueError("secrets must be a non-empty JSON object of {name: value}.")
+        validated: dict[str, str] = {}
+        for raw_k, raw_v in secrets_map.items():
+            k = self.validate_name(raw_k)
+            if not isinstance(raw_v, str):
+                raise ValueError(f"Secret value for '{k}' must be a string.")
+            if "\x00" in raw_v:
+                raise ValueError(f"Secret value for '{k}' must not contain NUL bytes.")
+            if len(raw_v) > self.MAX_VALUE_LEN:
+                raise ValueError(
+                    f"Secret value for '{k}' exceeds maximum length ({self.MAX_VALUE_LEN} bytes)."
+                )
+            validated[k] = raw_v
+        with self._lock:
+            if len(set(self._secrets) | set(validated)) > self.MAX_SECRETS:
+                raise ValueError(f"SecretsVault limit exceeded (max {self.MAX_SECRETS} secrets).")
+            self._secrets.update(validated)
+            self._version += 1
+            self._rebuild_pattern_locked()
+            return sorted(validated.keys())
+
+    def list_keys(self) -> list[str]:
+        with self._lock:
+            return sorted(self._secrets.keys())
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._secrets)
+
+    def clear(self, names: list[str] | None = None) -> list[str]:
+        with self._lock:
+            if names is None:
+                cleared = sorted(self._secrets.keys())
+                self._secrets.clear()
+            else:
+                if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                    raise ValueError("names must be a list of secret key strings.")
+                cleared = []
+                for n in names:
+                    if n in self._secrets:
+                        self._secrets.pop(n, None)
+                        cleared.append(n)
+                cleared.sort()
+            if cleared:
+                self._version += 1
+                self._rebuild_pattern_locked()
+            return cleared
+
+    def snapshot(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._secrets)
+
+    def version_and_snapshot(self) -> tuple[int, dict[str, str]]:
+        with self._lock:
+            return self._version, dict(self._secrets)
+
+    def has_redactable_secrets(self) -> bool:
+        with self._lock:
+            return self._pattern is not None
+
+    def redact(self, text: str) -> str:
+        if not text or not isinstance(text, str):
+            return text
+        with self._lock:
+            pat = self._pattern
+        if pat is None:
+            return text
+        return pat.sub(self.PLACEHOLDER, text)
+
+
 def _scrubbed_child_env() -> dict[str, str]:
-    """Return a copy of os.environ with account/tunnel secrets stripped so child jobs cannot leak them."""
+    """Return a copy of os.environ with account/tunnel secrets stripped and vault secrets injected."""
     env = os.environ.copy()
     for k in _SCRUBBED_SECRET_ENV_KEYS:
         env.pop(k, None)
+    st = globals().get("STATE")
+    vault = getattr(st, "vault", None) if st is not None else None
+    if vault is not None:
+        env.update(vault.snapshot())
     return env
 
 
@@ -258,6 +419,8 @@ class PtySession:
         self._live_started = 0.0
         self._live_sentinel = ""
         self._live_buf = bytearray()
+        self._vault_version: int = -1
+        self._vault_keys: set[str] = set()
         self.master_fd: int = -1
         self.proc: subprocess.Popen | None = None
         self._spawn()
@@ -269,6 +432,13 @@ class PtySession:
         fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
 
         env = _scrubbed_child_env()
+        st = globals().get("STATE")
+        vault = getattr(st, "vault", None) if st is not None else None
+        if vault is not None:
+            ver, snap = vault.version_and_snapshot()
+            env.update(snap)
+            self._vault_version = ver
+            self._vault_keys = set(snap.keys())
         env["TERM"] = "dumb"
         env["PS1"] = ""
 
@@ -287,8 +457,8 @@ class PtySession:
         fcntl.fcntl(master_fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
         self.master_fd = master_fd
 
-        # Disable input echo so sent commands do not duplicate in output
-        os.write(self.master_fd, b"stty -echo\n")
+        # Disable input echo and bash history so sent commands/secrets never echo or accumulate in history
+        os.write(self.master_fd, b"stty -echo; set +o history; unset HISTFILE\n")
         time.sleep(0.15)
         self._drain_nonblocking()
 
@@ -312,10 +482,167 @@ class PtySession:
                 pass
             self._spawn()
 
+    @staticmethod
+    def _escape_bash_dollar_char(ch: str) -> str:
+        o = ord(ch)
+        if ch == "\\":
+            return "\\\\"
+        if ch == "'":
+            return "\\'"
+        if ch == "\n":
+            return "\\n"
+        if ch == "\r":
+            return "\\r"
+        if ch == "\t":
+            return "\\t"
+        if o < 0x20 or o == 0x7F:
+            return f"\\x{o:02x}"
+        return ch
+
+    @classmethod
+    def _bash_dollar_quote(cls, val: str) -> str:
+        """Encode any string as a single-line ANSI-C bash $'...' literal safe against injection/newlines."""
+        return "$'" + "".join(cls._escape_bash_dollar_char(ch) for ch in val) + "'"
+
+    @classmethod
+    def _build_vault_sync_lines(
+        cls,
+        removed_keys: list[str],
+        secrets_snap: dict[str, str],
+        *,
+        max_line_bytes: int = 2048,
+    ) -> list[str]:
+        """Build newline-separated bash export/unset commands strictly bounded below Linux MAX_CANON (4096B)."""
+        cap = max(256, min(3072, int(max_line_bytes)))
+        lines: list[str] = ["stty -echo; set +o history; unset HISTFILE"]
+        for removed in sorted(removed_keys):
+            lines.append(f"unset {removed}")
+        for k, v in sorted(secrets_snap.items()):
+            if v == "":
+                lines.append(f"export {k}=''")
+                continue
+            first_prefix = f"export {k}=$'"
+            cont_prefix = f"{k}+=$'"
+            suffix = "'"
+            cur_prefix = first_prefix
+            cur_parts: list[str] = []
+            cur_bytes = len(cur_prefix.encode("utf-8")) + len(suffix)
+            for ch in v:
+                esc = cls._escape_bash_dollar_char(ch)
+                esc_len = len(esc.encode("utf-8"))
+                if cur_parts and cur_bytes + esc_len > cap:
+                    lines.append(cur_prefix + "".join(cur_parts) + suffix)
+                    cur_prefix = cont_prefix
+                    cur_parts = [esc]
+                    cur_bytes = len(cur_prefix.encode("utf-8")) + len(suffix) + esc_len
+                else:
+                    cur_parts.append(esc)
+                    cur_bytes += esc_len
+            if cur_parts or cur_prefix == first_prefix:
+                lines.append(cur_prefix + "".join(cur_parts) + suffix)
+        return lines
+
+    def _write_all(
+        self,
+        data: bytes,
+        timeout_sec: float = 5.0,
+        read_sink: bytearray | None = None,
+    ) -> bool:
+        """Write all bytes to non-blocking PTY master_fd using select, draining reads to avoid deadlock."""
+        view = memoryview(data)
+        sent = 0
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        while sent < len(view):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            r, w, _ = select.select([self.master_fd], [self.master_fd], [], min(0.1, rem))
+            if r:
+                try:
+                    got = os.read(self.master_fd, 65536)
+                    if got and read_sink is not None:
+                        read_sink.extend(got)
+                        if len(read_sink) > 8192:
+                            del read_sink[:-8192]
+                except OSError:
+                    pass
+            if not w:
+                if self.proc and self.proc.poll() is not None:
+                    return False
+                continue
+            try:
+                n = os.write(self.master_fd, view[sent:])
+                if n <= 0:
+                    return False
+                sent += n
+            except BlockingIOError:
+                continue
+            except OSError:
+                return False
+        return True
+
+    def _sync_vault_env(self, vault: SecretsVault) -> None:
+        """Silently apply vault export/unset delta to live PTY before starting user command."""
+        ver, snap = vault.version_and_snapshot()
+        if ver == self._vault_version:
+            return
+        removed_keys = sorted(self._vault_keys - set(snap.keys()))
+        if not removed_keys and not snap:
+            self._vault_version = ver
+            self._vault_keys = set()
+            return
+        sync_lines = self._build_vault_sync_lines(removed_keys, snap)
+        uid = uuid.uuid4().hex
+        half = len(uid) // 2
+        marker = f"__MCP_ENV_{uid}__"
+        sync_lines.append(f"printf '\\n__MCP_ENV_%s__\\n' '{uid[:half]}''{uid[half:]}'")
+
+        pre_buf = bytearray()
+        for ln in sync_lines:
+            if not self._write_all(
+                (ln + "\n").encode("utf-8", errors="replace"),
+                timeout_sec=3.0,
+                read_sink=pre_buf,
+            ):
+                self._drain_nonblocking(0.0)
+                return
+
+        buf = pre_buf.decode("utf-8", errors="replace")[-4096:]
+        marker_seen = marker in buf
+        deadline = time.monotonic() + max(2.0, min(10.0, 0.05 * len(sync_lines) + 2.0))
+        while not marker_seen and time.monotonic() < deadline:
+            rem = max(0.01, deadline - time.monotonic())
+            r, _, _ = select.select([self.master_fd], [], [], min(0.1, rem))
+            if not r:
+                if self.proc and self.proc.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(self.master_fd, 65536)
+                if not chunk:
+                    break
+                buf = (buf + chunk.decode("utf-8", errors="replace"))[-4096:]
+                if marker in buf:
+                    marker_seen = True
+                    break
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+        self._drain_nonblocking(0.0)
+        if marker_seen:
+            self._vault_version = ver
+            self._vault_keys = set(snap.keys())
+
     def exec_command(self, command: str, timeout_sec: float = 60.0) -> dict:
         with self.lock:
             self.ensure_alive()
             self._drain_nonblocking(0.0)
+
+            st = globals().get("STATE")
+            vault = getattr(st, "vault", None) if st is not None else None
+            if vault is not None:
+                self._sync_vault_env(vault)
 
             uid = uuid.uuid4().hex
             half = len(uid) // 2
@@ -421,6 +748,8 @@ class PtySession:
                 raw_text = raw_text[:idx]
 
             cleaned = clean_tqdm(raw_text).strip("\n")
+            if vault is not None:
+                cleaned = vault.redact(cleaned)
             if len(cleaned) > 60000:
                 cleaned = (
                     cleaned[:15000]
@@ -451,6 +780,11 @@ class PtySession:
             if idx != -1:
                 txt = txt[:idx]
         cleaned = clean_tqdm(txt).strip("\n")
+        st = globals().get("STATE")
+        vault = getattr(st, "vault", None) if st is not None else None
+        if vault is not None:
+            cleaned = vault.redact(cleaned)
+            cmd = vault.redact(cmd)
         lines = cleaned.splitlines()[-60:]
         tail = "\n".join(lines)[-8000:]
         return {
@@ -583,7 +917,16 @@ class JobManager:
             self._procs[job_id] = proc
             self._log_handles[job_id] = fh
             self._persist_index()
-            return dict(meta)
+            return self._redacted_meta(meta)
+
+    @staticmethod
+    def _redacted_meta(meta: dict) -> dict:
+        item = dict(meta)
+        st = globals().get("STATE")
+        vault = getattr(st, "vault", None) if st is not None else None
+        if vault is not None and item.get("command"):
+            item["command"] = vault.redact(str(item["command"]))
+        return item
 
     def _refresh_locked(self) -> None:
         changed = False
@@ -608,7 +951,8 @@ class JobManager:
     def _persist_index(self) -> None:
         try:
             idx_file = LOG_DIR / "jobs_index.json"
-            idx_file.write_text(json.dumps(list(self._jobs.values()), indent=2), encoding="utf-8")
+            safe_jobs = [self._redacted_meta(m) for m in self._jobs.values()]
+            idx_file.write_text(json.dumps(safe_jobs, indent=2), encoding="utf-8")
         except Exception:
             pass
 
@@ -618,7 +962,7 @@ class JobManager:
             now = time.time()
             out = []
             for meta in self._jobs.values():
-                item = dict(meta)
+                item = self._redacted_meta(meta)
                 end_t = item["ended_at"] or now
                 item["runtime_sec"] = round(end_t - item["started_at"], 1)
                 lp = Path(item["log_path"])
@@ -636,7 +980,7 @@ class JobManager:
             self._refresh_locked()
             if job_id not in self._jobs:
                 raise KeyError(f"Unknown job_id: {job_id}")
-            meta = dict(self._jobs[job_id])
+            meta = self._redacted_meta(self._jobs[job_id])
             fh = self._log_handles.get(job_id)
             if fh:
                 try:
@@ -655,6 +999,10 @@ class JobManager:
                 rf.seek(size - max_tail_bytes)
             raw = rf.read(max_tail_bytes)
         cleaned = clean_tqdm(raw.decode("utf-8", errors="replace"))
+        st = globals().get("STATE")
+        vault = getattr(st, "vault", None) if st is not None else None
+        if vault is not None:
+            cleaned = vault.redact(cleaned)
         lines = cleaned.splitlines()
         if grep:
             try:
@@ -670,7 +1018,7 @@ class JobManager:
             self._refresh_locked()
             if job_id not in self._jobs:
                 raise KeyError(f"Unknown job_id: {job_id}")
-            meta = dict(self._jobs[job_id])
+            meta = self._redacted_meta(self._jobs[job_id])
             fh = self._log_handles.get(job_id)
             if fh:
                 try:
@@ -692,8 +1040,24 @@ class JobManager:
         with open(lp, "rb") as rf:
             rf.seek(start)
             data = rf.read(max(1024, int(max_bytes)))
+
+        st = globals().get("STATE")
+        vault = getattr(st, "vault", None) if st is not None else None
+        has_secrets = vault is not None and vault.has_redactable_secrets()
+        if has_secrets and offset == 0 and start > 0:
+            first_nl = data.find(b"\n")
+            if first_nl != -1 and first_nl + 1 < len(data):
+                start += first_nl + 1
+                data = data[first_nl + 1 :]
+        if has_secrets and (start + len(data)) < size:
+            last_nl = data.rfind(b"\n")
+            if last_nl > 0:
+                data = data[: last_nl + 1]
+
         next_off = start + len(data)
         cleaned = clean_tqdm(data.decode("utf-8", errors="replace"))
+        if vault is not None:
+            cleaned = vault.redact(cleaned)
         return {"job": meta, "chunk": cleaned, "next_offset": next_off}
 
     def kill_job(self, job_id: str, sig_name: str = "SIGTERM") -> dict:
@@ -711,7 +1075,7 @@ class JobManager:
         time.sleep(0.4)
         with self._lock:
             self._refresh_locked()
-            return dict(self._jobs[job_id])
+            return self._redacted_meta(self._jobs[job_id])
 
     def terminate_all_running(self) -> None:
         with self._lock:
@@ -742,10 +1106,11 @@ class JobManager:
 class EventBus:
     """Thread-safe ring buffer capturing all MCP/CLI/TUI operations for live terminal visibility."""
 
-    def __init__(self, maxlen: int = 250) -> None:
+    def __init__(self, maxlen: int = 250, redactor=None) -> None:
         self._lock = threading.Lock()
         self._seq = 0
         self._items: deque[dict] = deque(maxlen=maxlen)
+        self._redactor = redactor
 
     def push(
         self,
@@ -756,6 +1121,17 @@ class EventBus:
         exit_code: int | None = None,
         duration_sec: float | None = None,
     ) -> dict:
+        redactor = self._redactor
+        if redactor is None:
+            st = globals().get("STATE")
+            vault = getattr(st, "vault", None) if st is not None else None
+            redactor = vault.redact if vault is not None else None
+        clean_summary = redactor(summary) if (redactor is not None and summary) else summary
+        if detail:
+            bounded_detail = detail[:65536]
+            clean_detail = (redactor(bounded_detail) if redactor is not None else bounded_detail)[:1500]
+        else:
+            clean_detail = ""
         with self._lock:
             self._seq += 1
             ev = {
@@ -763,8 +1139,8 @@ class EventBus:
                 "ts": round(time.time(), 3),
                 "caller": caller or "mcp",
                 "kind": kind,
-                "summary": summary,
-                "detail": detail[:1500] if detail else "",
+                "summary": clean_summary,
+                "detail": clean_detail,
                 "exit_code": exit_code,
                 "duration_sec": duration_sec,
             }
@@ -811,6 +1187,751 @@ class IdempotencyRegistry:
             self._cache[key] = (now, code, dict(data))
 
 
+class UploadConflictError(Exception):
+    """Raised on out-of-order, parameter-mismatched, or conflicting upload chunks (HTTP 409)."""
+
+    def __init__(self, message: str, *, expected_chunk_index: int | None = None) -> None:
+        super().__init__(message)
+        self.expected_chunk_index = expected_chunk_index
+
+
+class PayloadTooLargeError(Exception):
+    """Raised when a chunk or aggregate transfer exceeds size limits (HTTP 413)."""
+
+
+class InsufficientDiskError(Exception):
+    """Raised when free disk space is below the safety margin (HTTP 507)."""
+
+
+def _nearest_existing_dir(path: Path) -> Path:
+    cur = path
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    return cur if cur.exists() else Path("/")
+
+
+def _atomic_move_file(src: Path, dst: Path, tag: str = "") -> None:
+    """Atomically move src -> dst, safely handling cross-device EXDEV mounts."""
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    tmp_dst = dst.parent / f".{dst.name}.{tag or uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(src, "rb") as rf, open(tmp_dst, "wb") as wf:
+            shutil.copyfileobj(rf, wf, length=1024 * 1024)
+            wf.flush()
+            os.fsync(wf.fileno())
+        os.replace(tmp_dst, dst)
+        src.unlink(missing_ok=True)
+    except Exception:
+        tmp_dst.unlink(missing_ok=True)
+        raise
+
+
+class ChunkUploadManager:
+    """Resumable sequential chunked upload manager with SHA-256 verification and disk caps."""
+
+    ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+    SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+    MAX_CHUNK_BYTES = 32 * 1024 * 1024         # 32 MiB per chunk (under Cloudflare 100 MB cap)
+    MAX_TOTAL_BYTES = 19 * 1024 * 1024 * 1024  # 19 GiB hard cap
+    MAX_CHUNKS = 4096
+    MAX_CONCURRENT = 16
+    STALE_TTL_SEC = 1800.0                     # 30 minutes
+    COMPLETED_TTL_SEC = 600.0                  # 10 minutes retry cache
+    MIN_FREE_DISK_BYTES = 256 * 1024 * 1024    # 256 MiB free disk safety margin
+
+    def __init__(
+        self,
+        uploads_dir: Path | None = None,
+        *,
+        max_total_bytes: int = MAX_TOTAL_BYTES,
+        max_chunk_bytes: int = MAX_CHUNK_BYTES,
+        stale_ttl_sec: float = STALE_TTL_SEC,
+        min_free_bytes: int = MIN_FREE_DISK_BYTES,
+    ) -> None:
+        self._uploads_dir = uploads_dir
+        self._max_total_bytes = int(max_total_bytes)
+        self._max_chunk_bytes = int(max_chunk_bytes)
+        self._stale_ttl_sec = float(stale_ttl_sec)
+        self._min_free_bytes = int(min_free_bytes)
+        self._lock = threading.Lock()
+        self._id_locks: dict[str, threading.Lock] = {}
+        self._sessions: dict[str, dict] = {}
+        self._completed: dict[str, tuple[float, str, dict]] = {}
+
+    def _dir(self) -> Path:
+        if self._uploads_dir is not None:
+            return self._uploads_dir
+        runtime_dir = globals().get("TMP_DIR", Path("/tmp/kaggle_mcp_runtime"))
+        return Path(runtime_dir) / "uploads"
+
+    def _get_id_lock(self, upload_id: str) -> threading.Lock:
+        with self._lock:
+            lk = self._id_locks.get(upload_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._id_locks[upload_id] = lk
+            return lk
+
+    @classmethod
+    def validate_upload_id(cls, upload_id: str) -> str:
+        if not isinstance(upload_id, str) or not cls.ID_RE.fullmatch(upload_id):
+            raise ValueError(
+                f"Invalid upload_id {upload_id!r}: must match ^[A-Za-z0-9_-]{{8,64}}$."
+            )
+        return upload_id
+
+    @staticmethod
+    def validate_filename(filename: str) -> str:
+        if not isinstance(filename, str) or not filename or len(filename) > 255:
+            raise ValueError(f"Invalid upload filename: {filename!r}")
+        if filename in {".", ".."}:
+            raise ValueError(f"Invalid upload filename: {filename!r}")
+        if any(ch in filename for ch in ("/", "\\", ":", "\x00")) or any(ord(c) < 32 for c in filename):
+            raise ValueError(f"Invalid upload filename: {filename!r}")
+        if Path(filename).name != filename:
+            raise ValueError(f"Invalid upload filename: {filename!r}")
+        return filename
+
+    def cleanup_stale(self, now_mono: float | None = None, now_wall: float | None = None) -> int:
+        mono = time.monotonic() if now_mono is None else now_mono
+        wall = time.time() if now_wall is None else now_wall
+        with self._lock:
+            return self._cleanup_stale_locked(mono, wall)
+
+    def _cleanup_stale_locked(self, now_mono: float, now_wall: float) -> int:
+        removed = 0
+        for uid in list(self._sessions.keys()):
+            sess = self._sessions[uid]
+            lk = self._id_locks.get(uid)
+            if lk is not None and lk.locked():
+                continue
+            if now_mono - sess["updated_mono"] > self._stale_ttl_sec:
+                try:
+                    sess["part_path"].unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._sessions.pop(uid, None)
+                removed += 1
+
+        for uid in list(self._completed.keys()):
+            done_mono, _, _ = self._completed[uid]
+            if now_mono - done_mono > self.COMPLETED_TTL_SEC:
+                self._completed.pop(uid, None)
+
+        active_ids = set(self._sessions.keys()) | set(self._completed.keys())
+        for uid in list(self._id_locks.keys()):
+            if uid not in active_ids and not self._id_locks[uid].locked():
+                self._id_locks.pop(uid, None)
+
+        udir = self._dir()
+        if udir.is_dir():
+            for fp in udir.glob("*.part"):
+                stem = fp.stem
+                if stem in self._sessions:
+                    continue
+                try:
+                    if now_wall - fp.stat().st_mtime > self._stale_ttl_sec:
+                        fp.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    pass
+        return removed
+
+    def _check_free_disk(self, target_dir: Path, needed_bytes: int) -> None:
+        probe = _nearest_existing_dir(target_dir)
+        try:
+            free_b = shutil.disk_usage(probe).free
+        except OSError:
+            return
+        if free_b - max(0, needed_bytes) < self._min_free_bytes:
+            raise InsufficientDiskError(
+                f"Insufficient free disk space at {probe}: {free_b} bytes free, "
+                f"need {needed_bytes} + {self._min_free_bytes} safety margin."
+            )
+
+    def receive_chunk(
+        self,
+        *,
+        upload_id: str,
+        chunk_index: int,
+        total_chunks: int,
+        chunk_sha256: str,
+        remote_path: str,
+        mode: str = "tar",
+        filename: str = "",
+        data: bytes,
+        expected_total_size: int | None = None,
+    ) -> dict:
+        uid = self.validate_upload_id(upload_id)
+        mode_clean = (mode or "tar").strip().lower()
+        if mode_clean not in {"tar", "file"}:
+            raise ValueError(f"Invalid upload mode {mode!r}: expected 'tar' or 'file'.")
+        if not isinstance(total_chunks, int) or not (1 <= total_chunks <= self.MAX_CHUNKS):
+            raise ValueError(f"Invalid total_chunks {total_chunks!r}: must be 1..{self.MAX_CHUNKS}.")
+        if not isinstance(chunk_index, int) or not (0 <= chunk_index < total_chunks):
+            raise ValueError(f"Invalid chunk_index {chunk_index!r} for total_chunks={total_chunks}.")
+        if not isinstance(chunk_sha256, str) or not self.SHA256_RE.fullmatch(chunk_sha256):
+            raise ValueError("Invalid chunk_sha256: expected 64 hex characters.")
+        if len(data) > self._max_chunk_bytes:
+            raise PayloadTooLargeError(
+                f"Chunk size {len(data)} exceeds maximum chunk limit ({self._max_chunk_bytes} bytes)."
+            )
+        if expected_total_size is not None:
+            if not isinstance(expected_total_size, int) or expected_total_size < 0:
+                raise ValueError(f"Invalid total_size: {expected_total_size!r}")
+            if expected_total_size > self._max_total_bytes:
+                raise PayloadTooLargeError(
+                    f"Declared total_size {expected_total_size} exceeds limit ({self._max_total_bytes} bytes)."
+                )
+
+        fname_clean = ""
+        dest_dir = _assert_writable_path(remote_path, allow_root=True)
+        if mode_clean == "file":
+            fname_clean = self.validate_filename(filename)
+            pre_target = _assert_no_symlink_parents(dest_dir, fname_clean)
+            _assert_writable_path(str(pre_target))
+
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if not hmac.compare_digest(actual_sha, chunk_sha256.lower()):
+            raise ValueError(f"Chunk {chunk_index} SHA-256 mismatch.")
+
+        id_lock = self._get_id_lock(uid)
+        with id_lock:
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            with self._lock:
+                self._cleanup_stale_locked(now_mono, now_wall)
+                if uid in self._completed:
+                    _, last_sha, cached_resp = self._completed[uid]
+                    if (
+                        chunk_index == int(cached_resp.get("total_chunks", total_chunks)) - 1
+                        and hmac.compare_digest(actual_sha, last_sha)
+                    ):
+                        return {**cached_resp, "duplicate": True}
+                    raise UploadConflictError(f"Upload {uid} is already completed.")
+
+                sess = self._sessions.get(uid)
+                udir = self._dir()
+                udir.mkdir(parents=True, exist_ok=True)
+                agg_bytes = sum(s["bytes_received"] for s in self._sessions.values())
+
+                if sess is None:
+                    if chunk_index != 0:
+                        raise UploadConflictError(
+                            f"Out-of-order chunk: expected 0, got {chunk_index}.",
+                            expected_chunk_index=0,
+                        )
+                    if len(self._sessions) >= self.MAX_CONCURRENT:
+                        raise UploadConflictError(
+                            f"Too many concurrent uploads (max {self.MAX_CONCURRENT})."
+                        )
+                    projected = max(len(data), expected_total_size or 0)
+                    if agg_bytes + projected > self._max_total_bytes:
+                        raise PayloadTooLargeError(
+                            f"Aggregate upload size exceeds limit ({self._max_total_bytes} bytes)."
+                        )
+                    self._check_free_disk(udir, projected)
+                    part_path = (udir / f"{uid}.part").resolve()
+                    if not part_path.is_relative_to(udir.resolve()):
+                        raise PermissionError("Upload staging path escaped uploads directory.")
+                    part_path.write_bytes(b"")
+                    sess = {
+                        "upload_id": uid,
+                        "part_path": part_path,
+                        "dest_dir": str(dest_dir),
+                        "mode": mode_clean,
+                        "filename": fname_clean,
+                        "total_chunks": total_chunks,
+                        "expected_total_size": expected_total_size,
+                        "next_index": 0,
+                        "bytes_received": 0,
+                        "chunks_sha": [],
+                        "hasher": hashlib.sha256(),
+                        "updated_mono": now_mono,
+                    }
+                    self._sessions[uid] = sess
+                else:
+                    if (
+                        sess["dest_dir"] != str(dest_dir)
+                        or sess["mode"] != mode_clean
+                        or sess["filename"] != fname_clean
+                        or sess["total_chunks"] != total_chunks
+                        or (
+                            sess["expected_total_size"] is not None
+                            and expected_total_size is not None
+                            and sess["expected_total_size"] != expected_total_size
+                        )
+                    ):
+                        raise UploadConflictError(
+                            f"Upload {uid} parameters mismatch initial chunk metadata."
+                        )
+                    if chunk_index < sess["next_index"]:
+                        prev_sha = sess["chunks_sha"][chunk_index]
+                        if hmac.compare_digest(actual_sha, prev_sha):
+                            sess["updated_mono"] = now_mono
+                            return {
+                                "ok": True,
+                                "completed": False,
+                                "duplicate": True,
+                                "upload_id": uid,
+                                "chunk_index": chunk_index,
+                                "received_chunks": sess["next_index"],
+                                "total_chunks": total_chunks,
+                                "bytes_received": sess["bytes_received"],
+                            }
+                        raise UploadConflictError(
+                            f"Chunk {chunk_index} SHA-256 conflicts with already received chunk.",
+                            expected_chunk_index=sess["next_index"],
+                        )
+                    if chunk_index > sess["next_index"]:
+                        raise UploadConflictError(
+                            f"Out-of-order chunk: expected {sess['next_index']}, got {chunk_index}.",
+                            expected_chunk_index=sess["next_index"],
+                        )
+                    if agg_bytes + len(data) > self._max_total_bytes:
+                        raise PayloadTooLargeError(
+                            f"Aggregate upload size exceeds limit ({self._max_total_bytes} bytes)."
+                        )
+                    self._check_free_disk(udir, len(data))
+
+            # Append sequentially at exact offset (safe against partial short writes)
+            part_path = sess["part_path"]
+            write_offset = sess["bytes_received"]
+            try:
+                with open(part_path, "r+b") as wf:
+                    wf.seek(write_offset)
+                    if data:
+                        wf.write(data)
+                    wf.truncate(write_offset + len(data))
+                    wf.flush()
+            except Exception:
+                try:
+                    with open(part_path, "r+b") as wf:
+                        wf.truncate(write_offset)
+                except OSError:
+                    pass
+                raise
+
+            sess["hasher"].update(data)
+            sess["chunks_sha"].append(actual_sha)
+            sess["bytes_received"] += len(data)
+            sess["next_index"] += 1
+            sess["updated_mono"] = time.monotonic()
+
+            if sess["next_index"] < total_chunks:
+                return {
+                    "ok": True,
+                    "completed": False,
+                    "upload_id": uid,
+                    "chunk_index": chunk_index,
+                    "received_chunks": sess["next_index"],
+                    "total_chunks": total_chunks,
+                    "bytes_received": sess["bytes_received"],
+                }
+
+            # Finalize upload under per-upload id_lock so concurrent retries wait cleanly
+            total_bytes = sess["bytes_received"]
+            overall_sha = sess["hasher"].hexdigest()
+            exp_size = sess["expected_total_size"]
+            try:
+                if exp_size is not None and total_bytes != exp_size:
+                    raise ValueError(
+                        f"Total upload size mismatch: expected {exp_size}, got {total_bytes}."
+                    )
+                final_dest_dir = _assert_writable_path(sess["dest_dir"], allow_root=True)
+                self._check_free_disk(final_dest_dir, total_bytes)
+                if mode_clean == "file":
+                    final_dest_dir.mkdir(parents=True, exist_ok=True)
+                    target = _assert_no_symlink_parents(final_dest_dir, fname_clean)
+                    _assert_writable_path(str(target))
+                    if target.exists() and target.is_dir():
+                        raise ValueError(f"Destination path is an existing directory: {target}")
+                    _atomic_move_file(part_path, target, tag=uid)
+                    result = {
+                        "ok": True,
+                        "completed": True,
+                        "upload_id": uid,
+                        "mode": "file",
+                        "remote_path": str(target),
+                        "size_bytes": total_bytes,
+                        "extracted_entries": 1,
+                        "total_chunks": total_chunks,
+                        "sha256": overall_sha,
+                    }
+                else:
+                    extracted = safe_extract_tar_file(
+                        part_path,
+                        final_dest_dir,
+                        max_bytes=self._max_total_bytes,
+                    )
+                    result = {
+                        "ok": True,
+                        "completed": True,
+                        "upload_id": uid,
+                        "mode": "tar",
+                        "remote_path": str(final_dest_dir),
+                        "size_bytes": total_bytes,
+                        "extracted_entries": extracted,
+                        "total_chunks": total_chunks,
+                        "sha256": overall_sha,
+                    }
+            finally:
+                part_path.unlink(missing_ok=True)
+                with self._lock:
+                    self._sessions.pop(uid, None)
+
+            with self._lock:
+                if len(self._completed) >= 64:
+                    oldest = min(self._completed, key=lambda k: self._completed[k][0])
+                    self._completed.pop(oldest, None)
+                self._completed[uid] = (time.monotonic(), actual_sha, dict(result))
+            return result
+
+
+class ChunkDownloadManager:
+    """Zero-BytesIO ranged file downloader and disk-backed tar.gz streamer for directories."""
+
+    ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+    MAX_RANGE_BYTES = 24 * 1024 * 1024         # 24 MiB cap per HTTP range
+    DEFAULT_RANGE_BYTES = 16 * 1024 * 1024     # 16 MiB default chunk
+    MAX_ARCHIVE_BYTES = 19 * 1024 * 1024 * 1024
+    MAX_PREPARED = 8
+    STALE_TTL_SEC = 1800.0                     # 30 minutes
+    MIN_FREE_DISK_BYTES = 256 * 1024 * 1024
+
+    def __init__(
+        self,
+        downloads_dir: Path | None = None,
+        *,
+        stale_ttl_sec: float = STALE_TTL_SEC,
+        max_prepared: int = MAX_PREPARED,
+        max_range_bytes: int = MAX_RANGE_BYTES,
+        max_archive_bytes: int = MAX_ARCHIVE_BYTES,
+        min_free_bytes: int = MIN_FREE_DISK_BYTES,
+    ) -> None:
+        self._downloads_dir = downloads_dir
+        self._stale_ttl_sec = float(stale_ttl_sec)
+        self._max_prepared = int(max_prepared)
+        self._max_range_bytes = int(max_range_bytes)
+        self._max_archive_bytes = int(max_archive_bytes)
+        self._min_free_bytes = int(min_free_bytes)
+        self._lock = threading.Lock()
+        self._prepared: dict[str, dict] = {}
+
+    def _dir(self) -> Path:
+        if self._downloads_dir is not None:
+            return self._downloads_dir
+        runtime_dir = globals().get("TMP_DIR", Path("/tmp/kaggle_mcp_runtime"))
+        return Path(runtime_dir) / "downloads"
+
+    @classmethod
+    def validate_download_id(cls, download_id: str) -> str:
+        if not isinstance(download_id, str) or not cls.ID_RE.fullmatch(download_id):
+            raise ValueError(
+                f"Invalid download_id {download_id!r}: must match ^[A-Za-z0-9_-]{{8,64}}$."
+            )
+        return download_id
+
+    @staticmethod
+    def _runtime_root() -> Path:
+        runtime_dir_obj = globals().get("TMP_DIR")
+        return (
+            Path(runtime_dir_obj).resolve()
+            if runtime_dir_obj is not None
+            else Path("/tmp/kaggle_mcp_runtime").resolve()
+        )
+
+    @classmethod
+    def assert_readable_path(cls, raw_path: str) -> Path:
+        raw = str(raw_path or "").strip()
+        if not raw:
+            raise ValueError("Empty remote_path.")
+        target = Path(raw).resolve()
+        rt_root = cls._runtime_root()
+        if target == rt_root or target.is_relative_to(rt_root):
+            raise PermissionError(f"Refused read inside protected worker runtime dir: {target}")
+        if not target.exists():
+            raise FileNotFoundError(f"Remote path not found: {target}")
+        return target
+
+    def cleanup_stale(self, now_mono: float | None = None, now_wall: float | None = None) -> int:
+        mono = time.monotonic() if now_mono is None else now_mono
+        wall = time.time() if now_wall is None else now_wall
+        with self._lock:
+            return self._cleanup_stale_locked(mono, wall)
+
+    def _cleanup_stale_locked(self, now_mono: float, now_wall: float) -> int:
+        removed = 0
+        for did in list(self._prepared.keys()):
+            entry = self._prepared[did]
+            if now_mono - entry["updated_mono"] > self._stale_ttl_sec:
+                try:
+                    entry["path"].unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._prepared.pop(did, None)
+                removed += 1
+
+        ddir = self._dir()
+        if ddir.is_dir():
+            for fp in ddir.glob("*.tar.gz"):
+                did = fp.name[: -len(".tar.gz")]
+                if did in self._prepared:
+                    continue
+                try:
+                    if now_wall - fp.stat().st_mtime > self._stale_ttl_sec:
+                        fp.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    pass
+        return removed
+
+    def release(self, download_id: str) -> bool:
+        did = self.validate_download_id(download_id)
+        with self._lock:
+            entry = self._prepared.pop(did, None)
+            if entry is not None:
+                try:
+                    entry["path"].unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return True
+        return False
+
+    def _prepare_tar_archive(self, targets: list[Path]) -> dict:
+        ddir = self._dir()
+        ddir.mkdir(parents=True, exist_ok=True)
+        probe = _nearest_existing_dir(ddir)
+        try:
+            free_b = shutil.disk_usage(probe).free
+        except OSError:
+            free_b = self._min_free_bytes + 1
+        if free_b < self._min_free_bytes:
+            raise InsufficientDiskError(
+                f"Insufficient free disk space to prepare archive at {probe} ({free_b} bytes free)."
+            )
+
+        with self._lock:
+            self._cleanup_stale_locked(time.monotonic(), time.time())
+            while len(self._prepared) >= self._max_prepared:
+                oldest = min(self._prepared, key=lambda k: self._prepared[k]["updated_mono"])
+                old_entry = self._prepared.pop(oldest, None)
+                if old_entry is not None:
+                    try:
+                        old_entry["path"].unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        dl_id = uuid.uuid4().hex
+        arc_path = (ddir / f"{dl_id}.tar.gz").resolve()
+        if not arc_path.is_relative_to(ddir.resolve()):
+            raise PermissionError("Archive path escaped downloads directory.")
+
+        rt_root = self._runtime_root()
+        used_arcs: set[str] = set()
+        try:
+            with tarfile.open(arc_path, mode="w:gz", compresslevel=1, dereference=False) as tf:
+                for idx, target in enumerate(targets):
+                    top_arc = target.name or f"item_{idx}"
+                    if top_arc in used_arcs:
+                        top_arc = f"{idx}_{top_arc}"
+                    used_arcs.add(top_arc)
+
+                    if target.is_file():
+                        st = os.lstat(target)
+                        if not stat.S_ISREG(st.st_mode):
+                            raise ValueError(f"Refused to archive non-regular file: {target}")
+                        tf.add(str(target), arcname=top_arc, recursive=False)
+                        continue
+
+                    # Walk directory without following symlinks and skipping FIFOs/devices/TMP_DIR
+                    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+                        dp = Path(dirpath)
+                        rel_dir = dp.relative_to(target)
+                        arc_dir = (
+                            top_arc
+                            if str(rel_dir) in {"", "."}
+                            else f"{top_arc}/{rel_dir.as_posix()}"
+                        )
+                        try:
+                            dp_resolved = dp.resolve()
+                            if dp_resolved == rt_root or dp_resolved.is_relative_to(rt_root):
+                                dirnames[:] = []
+                                continue
+                        except OSError:
+                            dirnames[:] = []
+                            continue
+                        tf.add(str(dp), arcname=arc_dir, recursive=False)
+
+                        safe_dirs: list[str] = []
+                        for dname in dirnames:
+                            child = dp / dname
+                            try:
+                                lst = os.lstat(child)
+                                if not stat.S_ISDIR(lst.st_mode):
+                                    continue
+                                cres = child.resolve()
+                                if cres == rt_root or cres.is_relative_to(rt_root):
+                                    continue
+                                safe_dirs.append(dname)
+                            except OSError:
+                                continue
+                        dirnames[:] = safe_dirs
+
+                        for fname in filenames:
+                            fpath = dp / fname
+                            try:
+                                lst = os.lstat(fpath)
+                                # Strictly regular files only (blocks symlinks, FIFOs, sockets, device nodes)
+                                if not stat.S_ISREG(lst.st_mode):
+                                    continue
+                                fres = fpath.resolve()
+                                if fres == rt_root or fres.is_relative_to(rt_root):
+                                    continue
+                                tf.add(str(fpath), arcname=f"{arc_dir}/{fname}", recursive=False)
+                            except OSError:
+                                continue
+                        if arc_path.exists() and arc_path.stat().st_size > self._max_archive_bytes:
+                            raise PayloadTooLargeError(
+                                f"Prepared download archive exceeds limit ({self._max_archive_bytes} bytes)."
+                            )
+
+            st_arc = arc_path.stat()
+            if st_arc.st_size > self._max_archive_bytes:
+                raise PayloadTooLargeError(
+                    f"Prepared download archive exceeds limit ({self._max_archive_bytes} bytes)."
+                )
+        except Exception:
+            arc_path.unlink(missing_ok=True)
+            raise
+
+        fname = f"{targets[0].name}.tar.gz" if len(targets) == 1 else "bundle.tar.gz"
+        entry = {
+            "download_id": dl_id,
+            "path": arc_path,
+            "size": st_arc.st_size,
+            "filename": fname,
+            "mtime": round(st_arc.st_mtime, 3),
+            "updated_mono": time.monotonic(),
+        }
+        with self._lock:
+            self._prepared[dl_id] = entry
+        return entry
+
+    @staticmethod
+    def _read_file_slice(
+        file_path: Path,
+        *,
+        offset: int,
+        length: int,
+        mode: str,
+        filename: str,
+        download_id: str = "",
+    ) -> tuple[bytes, dict[str, str]]:
+        st = file_path.stat()
+        total_size = st.st_size
+        mtime = round(st.st_mtime, 3)
+        if offset >= total_size:
+            data = b""
+            eof = True
+        else:
+            with open(file_path, "rb") as rf:
+                rf.seek(offset)
+                data = rf.read(length)
+            eof = (offset + len(data)) >= total_size
+        chunk_sha = hashlib.sha256(data).hexdigest()
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "X-Total-Size": str(total_size),
+            "X-Chunk-Sha256": chunk_sha,
+            "X-Chunk-Offset": str(offset),
+            "X-Chunk-Length": str(len(data)),
+            "X-EOF": "true" if eof else "false",
+            "X-Mode": mode,
+            "X-Filename": urllib.parse.quote(filename, safe=""),
+            "X-File-Mtime": str(mtime),
+        }
+        if download_id:
+            headers["X-Download-Id"] = download_id
+        return data, headers
+
+    def read_range(
+        self,
+        *,
+        remote_path: str = "",
+        remote_paths: list[str] | None = None,
+        offset: int = 0,
+        length: int = DEFAULT_RANGE_BYTES,
+        download_id: str = "",
+    ) -> tuple[bytes, dict[str, str]]:
+        if not isinstance(offset, int) or offset < 0:
+            raise ValueError(f"Invalid offset {offset!r}: must be >= 0.")
+        if not isinstance(length, int) or length <= 0:
+            raise ValueError(f"Invalid length {length!r}: must be > 0.")
+        req_len = min(length, self._max_range_bytes)
+
+        self.cleanup_stale()
+
+        if download_id:
+            did = self.validate_download_id(download_id)
+            with self._lock:
+                entry = self._prepared.get(did)
+                if entry is None or not entry["path"].is_file():
+                    raise FileNotFoundError(f"Unknown or expired download_id: {did}")
+                entry["updated_mono"] = time.monotonic()
+                arc_path = entry["path"]
+                fname = entry["filename"]
+            return self._read_file_slice(
+                arc_path,
+                offset=offset,
+                length=req_len,
+                mode="tar",
+                filename=fname,
+                download_id=did,
+            )
+
+        if remote_paths:
+            if not isinstance(remote_paths, list):
+                raise ValueError("remote_paths must be a list of path strings.")
+            targets = [self.assert_readable_path(p) for p in remote_paths]
+            entry = self._prepare_tar_archive(targets)
+            return self._read_file_slice(
+                entry["path"],
+                offset=offset,
+                length=req_len,
+                mode="tar",
+                filename=entry["filename"],
+                download_id=entry["download_id"],
+            )
+
+        target = self.assert_readable_path(remote_path)
+        st = target.stat()
+        if stat.S_ISDIR(st.st_mode):
+            entry = self._prepare_tar_archive([target])
+            return self._read_file_slice(
+                entry["path"],
+                offset=offset,
+                length=req_len,
+                mode="tar",
+                filename=entry["filename"],
+                download_id=entry["download_id"],
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refused to stream non-regular file: {target}")
+        return self._read_file_slice(
+            target,
+            offset=offset,
+            length=req_len,
+            mode="file",
+            filename=target.name,
+        )
+
+
 class WorkerState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -818,6 +1939,9 @@ class WorkerState:
         self.tunnel_url = ""
         self.ts_url = ""
         self.kaggle_sdk_ready = False
+        self.vault = SecretsVault()
+        self.uploads = ChunkUploadManager()
+        self.downloads = ChunkDownloadManager()
         self.pty_mgr = PtyManager()
         self.job_mgr = JobManager()
         self.events = EventBus()
@@ -837,7 +1961,7 @@ STATE = WorkerState()
 
 
 def ensure_kaggle_sdk_for_publish() -> None:
-    if STATE.kaggle_sdk_ready:
+    if bool(globals().get("ATTACHED", False)) or STATE.kaggle_sdk_ready:
         return
     if KAGGLE_SECRET.startswith("KGAT_"):
         subprocess.run(
@@ -866,6 +1990,8 @@ def _with_ephemeral_kaggle_auth(fn):
 
 def publish_state(status: str = "running") -> None:
     """Publish current tunnel URL and session heartbeat to private Kaggle Dataset."""
+    if bool(globals().get("ATTACHED", False)) or not STATE_DATASET_REF:
+        return
     try:
         ds_dir = TMP_DIR / "state_ds"
         ds_dir.mkdir(parents=True, exist_ok=True)
@@ -917,7 +2043,7 @@ def publish_state(status: str = "running") -> None:
 
 
 def start_tailscale_if_configured() -> None:
-    if not TS_AUTHKEY:
+    if bool(globals().get("ATTACHED", False)) or not TS_AUTHKEY:
         return
     try:
         ts_dir = TMP_DIR / "ts"
@@ -971,6 +2097,8 @@ def start_tailscale_if_configured() -> None:
 
 
 def cloudflared_supervisor() -> None:
+    if bool(globals().get("ATTACHED", False)):
+        return
     cf_bin = TMP_DIR / "cloudflared"
     quic_failures = 0
 
@@ -1068,16 +2196,45 @@ def safe_extract_tar(tar_bytes: bytes, dest_dir: Path) -> int:
     return count
 
 
-def safe_extract_tar_file(tar_path: Path, dest_dir: Path) -> int:
+def safe_extract_tar_file(
+    tar_path: Path,
+    dest_dir: Path,
+    max_bytes: int = 19 * 1024 * 1024 * 1024,
+) -> int:
     dest_dir = dest_dir.resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
     count = 0
+    total_extracted = 0
     with tarfile.open(tar_path, mode="r:*") as tf:
         for member in tf:
             if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
                 continue
-            _assert_no_symlink_parents(dest_dir, member.name)
-            tf.extract(member, path=dest_dir, filter="data")
+            target = _assert_no_symlink_parents(dest_dir, member.name)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                count += 1
+                continue
+            if not member.isfile():
+                continue
+            if member.size < 0 or member.size > max_bytes or total_extracted + member.size > max_bytes:
+                raise ValueError(f"Archive exceeds maximum safe extraction limit ({max_bytes} bytes).")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(member)
+            if src is None:
+                continue
+            with src, open(target, "wb") as out_f:
+                while True:
+                    buf = src.read(65536)
+                    if not buf:
+                        break
+                    total_extracted += len(buf)
+                    if total_extracted > max_bytes:
+                        out_f.close()
+                        target.unlink(missing_ok=True)
+                        raise ValueError(
+                            f"Archive exceeds maximum safe extraction limit ({max_bytes} bytes)."
+                        )
+                    out_f.write(buf)
             count += 1
     return count
 
@@ -1471,7 +2628,11 @@ class WorkerHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, data: dict) -> None:
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
-        use_gzip = len(body) >= 512 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        use_gzip = (
+            not bool(globals().get("ATTACHED", False))
+            and len(body) >= 512
+            and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        )
         if use_gzip:
             body = gzip.compress(body, compresslevel=4)
         self.send_response(code)
@@ -1479,9 +2640,68 @@ class WorkerHandler(BaseHTTPRequestHandler):
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+        self.wfile.flush()
+        if self.close_connection:
+            # RFC 9112 graceful teardown: half-close write side and briefly drain bounded unread bytes
+            # so the OS TCP stack sends FIN instead of RST wiping the 4xx/413 response.
+            try:
+                self.connection.shutdown(1)
+            except OSError:
+                pass
+            try:
+                self.connection.settimeout(0.15)
+                drained = 0
+                while drained < 65536:
+                    chunk = self.connection.recv(8192)
+                    if not chunk:
+                        break
+                    drained += len(chunk)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _redact(text: str) -> str:
+        st = globals().get("STATE")
+        vault = getattr(st, "vault", None) if st is not None else None
+        if vault is not None and text:
+            return vault.redact(text)
+        return text
+
+    def _read_exact_body(self, max_bytes: int) -> bytes:
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if raw_len == "":
+            length = 0
+        else:
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                self.close_connection = True
+                raise ValueError(f"Invalid Content-Length header: {raw_len!r}") from exc
+        if length < 0:
+            self.close_connection = True
+            raise ValueError(f"Negative Content-Length header: {length}")
+        if length > max_bytes:
+            self.close_connection = True
+            raise PayloadTooLargeError(
+                f"Request body {length} bytes exceeds maximum allowed ({max_bytes} bytes)."
+            )
+        if length == 0:
+            return b""
+        buf = bytearray()
+        remaining = length
+        while remaining > 0:
+            part = self.rfile.read(min(65536, remaining))
+            if not part:
+                self.close_connection = True
+                raise ValueError(f"Incomplete request body: expected {length} bytes, got {len(buf)}.")
+            buf.extend(part)
+            remaining -= len(part)
+        return bytes(buf)
 
     def _check_auth(self, touch_idle: bool = True) -> bool:
         auth = self.headers.get("Authorization", "")
@@ -1523,6 +2743,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
             hw = dict(WorkerHandler._hw_cache)
         return {
             "session_id": SESSION_ID,
+            "attached": bool(globals().get("ATTACHED", False)),
             "uptime_sec": round(uptime, 1),
             "remaining_before_drain_sec": round(max(0.0, MAX_LIFETIME_SEC - uptime), 1),
             "idle_sec": round(STATE.idle_sec(), 1),
@@ -1535,12 +2756,17 @@ class WorkerHandler(BaseHTTPRequestHandler):
         }
 
     def _read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(length) if length > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        raw = self._read_exact_body(32 * 1024 * 1024)
+        if not raw:
+            return {}
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON request body must be an object.")
+        return data
 
     def do_GET(self) -> None:
-        if self.path == "/ping":
+        route = urllib.parse.urlsplit(self.path).path
+        if route == "/ping":
             self._send_json(
                 200,
                 {
@@ -1554,25 +2780,42 @@ class WorkerHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
 
-        if self.path == "/status":
+        if route == "/status":
             self._send_json(200, self._build_status_dict())
             return
 
-        if self.path == "/jobs/list":
+        if route == "/jobs/list":
             self._send_json(200, {"jobs": STATE.job_mgr.list_jobs()})
             return
 
-        self._send_json(404, {"error": f"Unknown path: {self.path}"})
+        if route == "/secrets/list":
+            keys = STATE.vault.list_keys()
+            self._send_json(200, {"ok": True, "keys": keys, "count": len(keys)})
+            return
+
+        self._send_json(404, {"error": f"Unknown path: {route}"})
 
     def do_POST(self) -> None:
-        is_monitor = self.path in {"/monitor", "/fs/list", "/fs/read_text", "/fs/du", "/fs/inspect", "/fs/find"}
+        parsed = urllib.parse.urlsplit(self.path)
+        route = parsed.path
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        is_monitor = route in {"/monitor", "/fs/list", "/fs/read_text", "/fs/du", "/fs/inspect", "/fs/find"}
         if not self._check_auth(touch_idle=not is_monitor):
             return
 
         caller = self._caller()
 
+        def _param(header_name: str, query_name: str, default: str = "") -> str:
+            hv = self.headers.get(header_name)
+            if hv is not None and hv != "":
+                return hv
+            qv = query.get(query_name)
+            if qv and qv[0] != "":
+                return qv[0]
+            return default
+
         try:
-            if self.path == "/fs/list":
+            if route == "/fs/list":
                 req = self._read_json()
                 target_dir = Path(req.get("path") or str(WORKING_DIR))
                 if not target_dir.is_dir():
@@ -1596,7 +2839,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"path": str(target_dir), "entries": entries})
                 return
 
-            if self.path == "/fs/read_text":
+            if route == "/fs/read_text":
                 req = self._read_json()
                 fp = Path(req["path"])
                 max_b = min(524288, max(1024, int(req.get("max_bytes", 32768))))
@@ -1607,6 +2850,12 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 with open(fp, "rb") as rf:
                     raw_b = rf.read(max_b)
                 is_binary = b"\x00" in raw_b[:8192]
+                text_content = raw_b.decode("utf-8", errors="replace")
+                try:
+                    if fp.resolve().is_relative_to(LOG_DIR.resolve()):
+                        text_content = self._redact(text_content)
+                except Exception:
+                    pass
                 self._send_json(
                     200,
                     {
@@ -1614,12 +2863,12 @@ class WorkerHandler(BaseHTTPRequestHandler):
                         "size_bytes": size,
                         "truncated": size > max_b,
                         "is_binary": is_binary,
-                        "content": raw_b.decode("utf-8", errors="replace"),
+                        "content": text_content,
                     },
                 )
                 return
 
-            if self.path == "/fs/write_text":
+            if route == "/fs/write_text":
                 req = self._read_json()
                 fp = _assert_writable_path(req["path"])
                 raw_bytes = str(req.get("content", "")).encode("utf-8")
@@ -1652,14 +2901,14 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if self.path == "/fs/mkdir":
+            if route == "/fs/mkdir":
                 req = self._read_json()
                 dp = _assert_writable_path(req["path"])
                 dp.mkdir(parents=True, exist_ok=True)
                 self._send_json(200, {"ok": True, "path": str(dp)})
                 return
 
-            if self.path == "/fs/delete":
+            if route == "/fs/delete":
                 req = self._read_json()
                 target = _assert_writable_path(req["path"])
                 if not target.exists():
@@ -1677,7 +2926,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "path": str(target)})
                 return
 
-            if self.path == "/fs/rename":
+            if route == "/fs/rename":
                 req = self._read_json()
                 src_p = _assert_writable_path(req["src"])
                 dst_p = _assert_writable_path(req["dst"])
@@ -1693,7 +2942,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "src": str(src_p), "dst": str(dst_p)})
                 return
 
-            if self.path == "/fs/copy":
+            if route == "/fs/copy":
                 req = self._read_json()
                 src_p = Path(req["src"]).resolve()
                 dst_p = _assert_writable_path(req["dst"])
@@ -1714,7 +2963,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "src": str(src_p), "dst": str(dst_p)})
                 return
 
-            if self.path == "/fs/du":
+            if route == "/fs/du":
                 req = self._read_json()
                 target = Path(req.get("path") or str(WORKING_DIR)).resolve()
                 result = compute_disk_usage(
@@ -1725,13 +2974,13 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, result)
                 return
 
-            if self.path == "/fs/inspect":
+            if route == "/fs/inspect":
                 req = self._read_json()
                 fp = Path(req["path"])
                 self._send_json(200, inspect_remote_file(fp))
                 return
 
-            if self.path == "/fs/extract":
+            if route == "/fs/extract":
                 req = self._read_json()
                 src_p = Path(req["src"]).resolve()
                 if not src_p.is_file():
@@ -1759,7 +3008,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "src": str(src_p), "dest_dir": str(dest_p), "count": count})
                 return
 
-            if self.path == "/fs/archive":
+            if route == "/fs/archive":
                 req = self._read_json()
                 raw_paths = req.get("paths") or []
                 if not raw_paths:
@@ -1793,7 +3042,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if self.path == "/fs/find":
+            if route == "/fs/find":
                 req = self._read_json()
                 root = Path(req.get("root") or str(WORKING_DIR)).resolve()
                 if not root.exists():
@@ -1868,7 +3117,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if self.path == "/fs/publish_dataset":
+            if route == "/fs/publish_dataset":
                 req = self._read_json()
                 src_dir = Path(req["source_dir"]).resolve()
                 if not src_dir.is_dir():
@@ -1945,7 +3194,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if self.path == "/proc/kill":
+            if route == "/proc/kill":
                 req = self._read_json()
                 pid = int(req["pid"])
                 sig_name = str(req.get("sig") or "SIGTERM").strip().upper()
@@ -1961,7 +3210,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "pid": pid, "sig": sig_name})
                 return
 
-            if self.path == "/monitor":
+            if route == "/monitor":
                 req = self._read_json()
                 latest_seq, new_events = STATE.events.since(int(req.get("since_seq", 0)))
                 log_chunk = None
@@ -1988,7 +3237,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if self.path == "/term/exec":
+            if route == "/term/exec":
                 idem_key = (self.headers.get("X-Idempotency-Key") or "").strip()
                 cached = STATE.idempotency.get(idem_key)
                 if cached is not None:
@@ -2011,7 +3260,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, res)
                 return
 
-            if self.path == "/term/interrupt":
+            if route == "/term/interrupt":
                 req = self._read_json()
                 sess_name = str(req.get("session") or "default")
                 sent = STATE.pty_mgr.interrupt(sess_name)
@@ -2027,7 +3276,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if self.path == "/jobs/spawn":
+            if route == "/jobs/spawn":
                 idem_key = (self.headers.get("X-Idempotency-Key") or "").strip()
                 cached = STATE.idempotency.get(idem_key)
                 if cached is not None:
@@ -2051,7 +3300,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, meta)
                 return
 
-            if self.path == "/jobs/logs":
+            if route == "/jobs/logs":
                 req = self._read_json()
                 res = STATE.job_mgr.read_logs(
                     job_id=req["job_id"],
@@ -2061,7 +3310,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, res)
                 return
 
-            if self.path == "/jobs/logs_chunk":
+            if route == "/jobs/logs_chunk":
                 req = self._read_json()
                 res = STATE.job_mgr.read_logs_chunk(
                     job_id=req["job_id"],
@@ -2071,7 +3320,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, res)
                 return
 
-            if self.path == "/jobs/kill":
+            if route == "/jobs/kill":
                 req = self._read_json()
                 meta = STATE.job_mgr.kill_job(
                     job_id=req["job_id"],
@@ -2085,13 +3334,128 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(200, meta)
                 return
 
-            if self.path == "/fs/upload":
+            if route == "/secrets/set":
+                req = self._read_json()
+                keys = STATE.vault.set_many(req.get("secrets"))
+                preview = ", ".join(keys[:10]) + ("..." if len(keys) > 10 else "")
+                STATE.events.push(
+                    caller=caller,
+                    kind="secrets_set",
+                    summary=f"secrets_set ({len(keys)} key(s): {preview})",
+                )
+                self._send_json(
+                    200,
+                    {"ok": True, "keys": keys, "total_count": STATE.vault.count()},
+                )
+                return
+
+            if route == "/secrets/clear":
+                req = self._read_json()
+                names = req.get("names", None)
+                cleared = STATE.vault.clear(names)
+                STATE.events.push(
+                    caller=caller,
+                    kind="secrets_clear",
+                    summary=f"secrets_clear ({len(cleared)} key(s))",
+                )
+                self._send_json(
+                    200,
+                    {"ok": True, "cleared": cleared, "remaining": STATE.vault.count()},
+                )
+                return
+
+            if route == "/fs/upload_chunk":
+                try:
+                    upload_id = _param("X-Upload-Id", "upload_id")
+                    chunk_index = int(_param("X-Chunk-Index", "chunk_index"))
+                    total_chunks = int(_param("X-Total-Chunks", "total_chunks"))
+                    chunk_sha256 = _param("X-Chunk-Sha256", "chunk_sha256")
+                    remote_path = _param("X-Remote-Path", "remote_path", str(WORKING_DIR))
+                    mode = _param("X-Upload-Mode", "mode", "tar")
+                    filename_b64 = _param("X-Upload-Filename-B64", "filename_b64", "")
+                    if filename_b64:
+                        try:
+                            filename = base64.b64decode(
+                                filename_b64.encode("ascii"),
+                                validate=True,
+                            ).decode("utf-8")
+                        except Exception as exc:
+                            raise ValueError("Invalid X-Upload-Filename-B64 header.") from exc
+                    else:
+                        filename = _param("X-Upload-Filename", "filename", "")
+                    total_size_raw = _param("X-Total-Size", "total_size", "")
+                    expected_total_size = int(total_size_raw) if total_size_raw != "" else None
+                except Exception:
+                    self.close_connection = True
+                    raise
+                body = self._read_exact_body(STATE.uploads._max_chunk_bytes)
+                res = STATE.uploads.receive_chunk(
+                    upload_id=upload_id,
+                    chunk_index=chunk_index,
+                    total_chunks=total_chunks,
+                    chunk_sha256=chunk_sha256,
+                    remote_path=remote_path,
+                    mode=mode,
+                    filename=filename,
+                    data=body,
+                    expected_total_size=expected_total_size,
+                )
+                if res.get("completed") and not res.get("duplicate"):
+                    STATE.events.push(
+                        caller=caller,
+                        kind="fs_push",
+                        summary=(
+                            f"fs_push (chunked {res['mode']}) -> {res['remote_path']} "
+                            f"({round(res['size_bytes']/1024, 1)} KB)"
+                        ),
+                    )
+                self._send_json(200, res)
+                return
+
+            if route == "/fs/download_range":
+                req = self._read_json()
+                if bool(req.get("release", False)):
+                    dl_id = str(req.get("download_id") or "").strip()
+                    released = STATE.downloads.release(dl_id)
+                    self._send_json(200, {"ok": True, "released": released, "download_id": dl_id})
+                    return
+                offset = int(req.get("offset", 0))
+                length = int(req.get("length", ChunkDownloadManager.DEFAULT_RANGE_BYTES))
+                download_id = str(req.get("download_id") or "").strip()
+                remote_path = str(req.get("remote_path") or "").strip()
+                remote_paths = req.get("remote_paths")
+                data, resp_headers = STATE.downloads.read_range(
+                    remote_path=remote_path,
+                    remote_paths=remote_paths,
+                    offset=offset,
+                    length=length,
+                    download_id=download_id,
+                )
+                if resp_headers.get("X-EOF") == "true":
+                    total_kb = round(int(resp_headers.get("X-Total-Size", "0")) / 1024, 1)
+                    STATE.events.push(
+                        caller=caller,
+                        kind="fs_pull",
+                        summary=(
+                            f"fs_pull (range {resp_headers.get('X-Mode')}) <- "
+                            f"{remote_path or download_id} ({total_kb} KB)"
+                        ),
+                    )
+                self.send_response(200)
+                for hk, hv in resp_headers.items():
+                    self.send_header(hk, hv)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if data:
+                    self.wfile.write(data)
+                return
+
+            if route == "/fs/upload":
                 remote_dest = _assert_writable_path(
                     self.headers.get("X-Remote-Path", str(WORKING_DIR)),
                     allow_root=True,
                 )
-                length = int(self.headers.get("Content-Length", "0"))
-                tar_bytes = self.rfile.read(length)
+                tar_bytes = self._read_exact_body(128 * 1024 * 1024)
                 extracted = safe_extract_tar(tar_bytes, remote_dest)
                 STATE.events.push(
                     caller=caller,
@@ -2104,9 +3468,9 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if self.path == "/fs/download":
+            if route == "/fs/download":
                 req = self._read_json()
-                target = Path(req["remote_path"])
+                target = ChunkDownloadManager.assert_readable_path(req["remote_path"])
                 tar_bytes = build_tar_bytes(target)
                 STATE.events.push(
                     caller=caller,
@@ -2121,43 +3485,59 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self.wfile.write(tar_bytes)
                 return
 
-            if self.path == "/shutdown":
+            if route == "/shutdown":
                 STATE.events.push(caller=caller, kind="shutdown", summary="Graceful worker shutdown triggered")
                 STATE.job_mgr.terminate_all_running()
                 self._send_json(200, {"ok": True, "shutting_down": True})
                 threading.Timer(0.5, SHUTDOWN_EVENT.set).start()
                 return
 
-            self._send_json(404, {"error": f"Unknown path: {self.path}"})
+            self._send_json(404, {"error": f"Unknown path: {route}"})
+        except UploadConflictError as exc:
+            payload: dict[str, object] = {"error": self._redact(str(exc))}
+            if exc.expected_chunk_index is not None:
+                payload["expected_chunk_index"] = exc.expected_chunk_index
+            self._send_json(409, payload)
+        except PayloadTooLargeError as exc:
+            self._send_json(413, {"error": self._redact(str(exc))})
+        except InsufficientDiskError as exc:
+            self._send_json(507, {"error": self._redact(str(exc))})
+        except ValueError as exc:
+            self._send_json(400, {"error": self._redact(str(exc))})
         except PermissionError as exc:
-            self._send_json(403, {"error": str(exc)})
+            self._send_json(403, {"error": self._redact(str(exc))})
         except (FileNotFoundError, KeyError) as exc:
-            self._send_json(404, {"error": str(exc)})
+            self._send_json(404, {"error": self._redact(str(exc))})
         except Exception as exc:
-            self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+            self._send_json(500, {"error": self._redact(f"{type(exc).__name__}: {exc}")})
 
 
 def main() -> None:
     fixup_cuda_env()
-    print(f"[worker] booting session={SESSION_ID} on port {RPC_PORT}", flush=True)
+    attached = bool(globals().get("ATTACHED", False))
+    print(f"[worker] booting session={SESSION_ID} on port {RPC_PORT} attached={attached}", flush=True)
 
-    # Pre-warm Kaggle SDK upgrade in parallel with cloudflared startup
-    sdk_thread = threading.Thread(target=ensure_kaggle_sdk_for_publish, daemon=True)
-    sdk_thread.start()
+    if not attached:
+        # Pre-warm Kaggle SDK upgrade in parallel with cloudflared startup
+        sdk_thread = threading.Thread(target=ensure_kaggle_sdk_for_publish, daemon=True)
+        sdk_thread.start()
 
-    httpd = FastHTTPServer(("0.0.0.0", RPC_PORT), WorkerHandler)
+    bind_host = "127.0.0.1" if attached else "0.0.0.0"
+    httpd = FastHTTPServer((bind_host, RPC_PORT), WorkerHandler)
     srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     srv_thread.start()
 
-    cf_thread = threading.Thread(target=cloudflared_supervisor, daemon=True)
-    cf_thread.start()
+    if not attached:
+        cf_thread = threading.Thread(target=cloudflared_supervisor, daemon=True)
+        cf_thread.start()
 
-    if TS_AUTHKEY:
-        ts_thread = threading.Thread(target=start_tailscale_if_configured, daemon=True)
-        ts_thread.start()
+        if TS_AUTHKEY:
+            ts_thread = threading.Thread(target=start_tailscale_if_configured, daemon=True)
+            ts_thread.start()
 
     drained = False
     last_gpu_sample = 0.0
+    disable_auto_exit = MAX_LIFETIME_SEC >= 10**8
 
     try:
         while not SHUTDOWN_EVENT.wait(5.0):
@@ -2170,6 +3550,9 @@ def main() -> None:
                 gpus = query_gpus()
                 max_u = max((g["util_pct"] for g in gpus), default=0.0)
                 STATE.gpu_util_window.append(max_u)
+
+            if disable_auto_exit:
+                continue
 
             # 11h35m checkpoint drain signal
             if not drained and elapsed >= DRAIN_AT_SEC:
@@ -2202,7 +3585,8 @@ def main() -> None:
     finally:
         STATE.job_mgr.terminate_all_running()
         STATE.pty_mgr.close_all()
-        publish_state("stopped")
+        if not attached:
+            publish_state("stopped")
         httpd.shutdown()
         print("[worker] clean exit(0).", flush=True)
 
