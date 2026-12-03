@@ -27,15 +27,17 @@ Kaggle's official `kernels_push` API executes non-interactive batch runs inside 
 flowchart TB
     subgraph Client["Local Host"]
         Agent["MCP Client (Claude / Cursor / Antigravity) or CLI (kgsh)"]
-        Server["server.py — 13 MCP Tools & CLI Router\n(stdout-protected JSON-RPC)"]
+        Server["server.py — 14 MCP Tools (MCP 2026 Annotations) & CLI Router\n(stdout-protected JSON-RPC + onboarding.py + attach.py)"]
+        Bridge["bridge.py --daemon (Warm NDJSON-RPC Sidecar)\n<-> kgsh-tui (Rust 60-FPS Cockpit)"]
         Store[".kaggle_mcp/sessions.json\n(RLock + OS File Lock: msvcrt / fcntl)"]
     end
 
-    subgraph Mode1["Mode 1: Interactive Live Worker (Internet ON — Up to 2 Parallel GPU VMs)"]
-        Boot["bootstrap_worker.py (stdlib ThreadingHTTPServer)"]
-        Sup["Tunnel Supervisor\nCloudflared / Tailscale netstack"]
+    subgraph Mode1["Mode 1: Interactive Live / Attached Worker (Internet ON — Up to 2 Parallel GPU VMs)"]
+        Boot["bootstrap_worker.py (stdlib ThreadingHTTPServer)\nLive Tunnel OR Attached Jupyter Proxy (ATTACHED=True)"]
+        Sup["Tunnel Supervisor\nCloudflared / Tailscale netstack / Jupyter Proxy"]
         StateDS["Private Handshake Dataset\n<user>/kaggle-mcp-state[-<slot>]"]
-        PTY["PtyManager (/bin/bash)\nSplit-Quote Sentinel Framing"]
+        PTY["PtyManager (/bin/bash)\nSplit-Quote Sentinel Framing + Vault Sync"]
+        Vault["SecretsVault (RAM-Only)\nLongest-First Redaction"]
         Jobs["JobManager (setsid)\nCUDA_VISIBLE_DEVICES Pinning"]
         Dog["Lifecycle Watchdog\n11h40m Safe Drain + Optional Idle Guard"]
     end
@@ -48,11 +50,12 @@ flowchart TB
 
     Agent <-->|"MCP stdio"| Server
     Server <--> Store
-    Server -->|"kernels_push"| Boot
-    Boot --> Sup & PTY & Jobs & Dog
+    Bridge <--> Store
+    Server -->|"kernels_push / attach WS"| Boot
+    Boot --> Sup & PTY & Vault & Jobs & Dog
     Sup -.->|"Publish tunnel_url"| StateDS
     StateDS -.->|"Auto-healing lookup"| Server
-    Server <-->|"HTTPS + 256-bit Bearer HMAC"| Sup
+    Server <-->|"HTTPS + 256-bit Bearer HMAC\n(/fs/upload_chunk, /fs/download_range, /secrets/*)"| Sup
 
     Server -->|"pip download"| Wheels
     Server -->|"kernels_push (enable_internet=false)"| Offline
@@ -107,9 +110,23 @@ When targeting restricted competition accelerators (`NvidiaL4x4`, `NvidiaRtxPro6
    - Kaggle's host-level `GET /api/v1/kernels/logs/stream/{owner}/{slug}` streams container stdout over Server-Sent Events (`text/event-stream`) even when container networking is disabled, but blocks until kernel completion.
    - `collect_stream_window` runs the SSE generator on a daemon thread feeding a `queue.Queue` with a bounded window (`wait_sec`) and early idle break (`idle_break_sec`), closes the underlying HTTP socket cleanly, and stitches cumulative/overlapping chunks via `merge_sse_log_snapshot` without $O(N^2)$ duplication.
 
-### 3.6. Stdout Purity & Security Boundaries
-- **MCP `stdio` Integrity**: Third-party SDKs (`kaggle>=2.2.0` / `kagglesdk`) occasionally print warnings or URLs to `sys.stdout`, which would corrupt MCP JSON-RPC frames. Every SDK import and API call in `launcher.py` and `batch.py` executes inside `contextlib.redirect_stdout(sys.stderr)`.
-- **Constant-Time Auth, Sandbox & Archive Safety**: All worker endpoints (except minimal `/ping` session-ID probes) verify `Authorization: Bearer <worker_token>` via `hmac.compare_digest`. File endpoints enforce `_assert_writable_path` (protecting `/kaggle/input` and `/tmp/kaggle_mcp_runtime`), archive packers exclude `.env*`/`kaggle.json`/private keys by default, extractors enforce `Path.is_relative_to`, symlink-parent checks, and a `2 GiB` extraction ceiling, and `tui_bin.py` enforces **Fail-Closed** `SHA256SUMS.txt` verification.
+### 3.6. Interactive Notebook Attach Mode (`attach.py`, `worker_template.py`, `launcher.py`)
+Users already running an interactive Kaggle Notebook in the browser can attach a slot directly via `kgsh attach <jupyter_proxy_url>` or the `kaggle_attach` MCP tool without launching a second commit session:
+1. **SSRF Validation & IP Pinning**: `attach.py` enforces HTTPS, rejects loopback/private/link-local/CGNAT (`100.64.0.0/10`)/metadata/multicast/IPv6-transition addresses (IPv4-mapped, 6to4, Teredo, NAT64), and pins the validated IP across both `httpcore`/`httpx` HTTPS calls and its zero-dependency stdlib RFC 6455 TLS WebSocket client (preserving TLS SNI and certificate validation).
+2. **Ephemeral Kernel Bootstrap**: Opens a temporary Jupyter kernel (`POST /api/kernels`), executes a compact bootstrap snippet over `/channels` to start `worker_template.py` (`ATTACHED=True`, skipping `cloudflared` and the 12h watchdog) on `127.0.0.1:8765`, verifies `/ping` through `/proxy/8765`, and immediately deletes the temporary Jupyter kernel so the user's notebook kernel remains untouched.
+3. **Safe Detach**: `ActiveSession(attached=True)` routes `kaggle_down` / `kgsh down` and TUI `x` to an in-band `/shutdown` + local session cleanup—never pushing over or deleting the interactive notebook, and functioning cleanly even without local Kaggle API credentials.
+
+### 3.7. Chunked Resumable Transfer & RAM-Only `SecretsVault` (`client.py`, `sync.py`, `worker_template.py`, `tui/src/worker.rs`)
+- **Chunked Transfer Protocol**: Both Python (`WorkerClient`) and Rust (`tui/src/worker.rs`) stream large files and `.tar.gz` bundles in `16 MiB` default chunks over `POST /fs/upload_chunk` and `POST /fs/download_range` with per-chunk `SHA-256` verification, Base64/percent-encoded filename validation, `X-Total-Size` consistency locking, atomic `.part` finalization (`EXDEV` copy fallback), `20 GiB` disk-backed streaming tar extraction limits, instant `Esc` cancellation in TUI (`CancelToken` + `.part` cleanup), and automatic HTTP 404 fallback to legacy `/fs/upload` / `/fs/download` on older workers.
+- **RAM-Only `SecretsVault`**: `POST /secrets/set`, `GET /secrets/list`, and `POST /secrets/clear` (CLI: `kgsh secret set/list/clear`) store runtime API tokens strictly in worker RAM. Secrets propagate to background jobs and into PTY sessions via `MAX_CANON`-safe (`<=2048 B` lines, `set +o history`, `marker_seen` version-gated) synchronization, reject dangerous env-override names (`LD_PRELOAD`, `PYTHONPATH`, `PYTHONBREAKPOINT`, `BASH_ENV`, `PATH`, etc.) with HTTP `403`, and apply longest-first redaction (plus proxy `/k/<id>/<tok>` scrubbing) across PTY output, job logs, and events.
+
+### 3.8. Onboarding Engine & Warm TUI Bridge Daemon (`onboarding.py`, `bridge.py`, `tui/src/bridge.rs`)
+- **Onboarding & Diagnostics (`onboarding.py`)**: Provides `kgsh init` (interactive/non-interactive `.env` setup with live auth & `KGAT_*` username resolution), 8-layer zero-GPU `kgsh doctor` (`--comp`, `--no-net`, `--json`), and `kgsh setup <client>` (safe JSON/TOML merge with timestamped backups and POSIX `O_EXCL` atomic `0600` writes).
+- **Warm NDJSON-RPC Sidecar (`bridge.py --daemon`)**: `kgsh-tui` maintains a persistent `python -m kaggle_mcp.bridge --daemon` child process communicating via line-delimited JSON requests/responses with a dedicated stderr drain thread (preventing Windows pipe deadlocks), automatic one-shot subprocess fallback if the daemon is busy (`>500 ms`) or unsupported, and one-time auto-restart on unexpected exit.
+
+### 3.9. Stdout Purity & Security Boundaries
+- **MCP `stdio` Integrity**: Third-party SDKs (`kaggle>=2.2.0` / `kagglesdk`) occasionally print warnings or URLs to `sys.stdout`, which would corrupt MCP JSON-RPC frames. Every SDK import and API call in `launcher.py`, `batch.py`, and `onboarding.py` executes inside `contextlib.redirect_stdout(sys.stderr)`.
+- **Constant-Time Auth, Sandbox & Archive Safety**: All worker endpoints (except minimal `/ping` session-ID probes) verify `Authorization: Bearer <worker_token>` via `hmac.compare_digest`. File endpoints enforce `_assert_writable_path` (protecting `/kaggle/input` and `/tmp/kaggle_mcp_runtime`), archive packers exclude `.env*`/`kaggle.json`/private keys by default, extractors enforce `Path.is_relative_to`, symlink-parent checks, and streaming Tar Bomb caps (`2 GiB` legacy / `20 GiB` chunked), and `tui_bin.py` enforces **Fail-Closed** `SHA256SUMS.txt` verification.
 
 ---
 
@@ -119,42 +136,50 @@ When targeting restricted competition accelerators (`NvidiaL4x4`, `NvidiaRtxPro6
 kaggle-shell-mcp/
 ├── pyproject.toml                     # Package metadata & CLI entrypoints (kgsh, kaggle-shell-mcp, kaggle-mcp)
 ├── ARCHITECTURE.md                    # System architecture & protocol internals
+├── SECURITY.md                        # Security controls, redaction & vulnerability reporting
 ├── README.md                          # English quickstart & reference
 ├── docs/README.vi.md                  # Vietnamese quickstart & reference
 ├── src/kaggle_mcp/
 │   ├── __init__.py                    # Version & package metadata
 │   ├── accelerators.py                # Hardware alias resolver (T4, L4x4, RTX Pro 6000, H100, TPU, CPU) & caps
 │   ├── activity.py                    # Local ~/.kaggle_mcp/activity.jsonl lifecycle stream for TUI visibility
+│   ├── attach.py                      # IP-pinned SSRF-safe Jupyter Proxy attach client (stdlib RFC 6455 TLS WS)
 │   ├── batch.py                       # Offline wheelhouse builder, batch runner & bounded Host SSE log reader
-│   ├── bridge.py                      # JSON stdin/stdout bridge for Rust TUI -> Kaggle SDK & launcher calls
-│   ├── client.py                      # Slotted HTTPS RPC client (/monitor, chunked logs, /fs/* & tunnel auto-heal)
-│   ├── config.py                      # .env / kaggle.json loader & file-locked multi-slot sessions.json
+│   ├── bridge.py                      # One-shot & warm NDJSON-RPC (--daemon) bridge for Rust TUI -> Kaggle SDK
+│   ├── client.py                      # Slotted HTTPS RPC client (/monitor, chunked /fs/*, /secrets/* & auto-heal)
+│   ├── config.py                      # .env / kaggle.json loader & file-locked multi-slot sessions.json (attached)
 │   ├── kaggle_hub.py                  # Kaggle Hub search, inspector, kernel logs/delete & CSV submission helpers
-│   ├── launcher.py                    # Multi-slot live bootstrap builder, source validator & parallel launcher
+│   ├── launcher.py                    # Multi-slot live bootstrap builder, progress callbacks & safe detach/shutdown
+│   ├── onboarding.py                  # kgsh init wizard, 8-layer zero-GPU kgsh doctor & safe MCP kgsh setup
 │   ├── profiles.py                    # Atomic boot profile store (~/.kaggle_mcp/profiles.json)
 │   ├── quota.py                       # Weekly GPU/TPU quota reader via native kagglesdk timedelta objects
 │   ├── repl.py                        # Interactive SSH-style bash REPL (kgsh shell) & tail -f log follower
-│   ├── server.py                      # 13 MCP tools + standalone kgsh CLI router
-│   ├── sync.py                        # Filtered .tar.gz packer/unpacker with path-traversal guards
+│   ├── server.py                      # 14 MCP tools (MCP 2026 ToolAnnotations + progress) & kgsh CLI router
+│   ├── sync.py                        # Filtered .tar.gz packer/unpacker with streaming 20 GiB & traversal guards
 │   ├── tui_bin.py                     # Prebuilt kgsh-tui locator & GitHub Release SHA-256 auto-downloader
 │   └── remote/
-│       └── worker_template.py         # Zero-dep stdlib remote daemon (PTY, JobManager, EventBus, /fs/* & /monitor)
+│       └── worker_template.py         # Zero-dep stdlib remote daemon (PTY, Jobs, SecretsVault, chunked /fs/*, ATTACHED)
 ├── tui/                               # Native Rust 60-FPS Dual-Panel TUI Cockpit (kgsh-tui)
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs                    # Event loop, adaptive polling, mouse capture & terminal restore guard
-│       ├── app/                       # State, async dispatch, keyboard/mouse input, selection & unit tests
-│       ├── ui/                        # Graphite minimalist dual-panel rendering, panes & modals
-│       ├── worker.rs                  # Async reqwest HTTP client for slotted worker & /fs/* RPCs
-│       ├── bridge.rs                  # Async tokio stdin/stdout caller for kaggle_mcp.bridge
-│       ├── state.rs                   # Shared sessions.json / profiles.json / activity bus readers
+│       ├── app/                       # State, FileEditor v2 (Undo/Redo/Find/Unicode), transfer cancel & tests
+│       ├── ui/                        # Graphite dual-panel rendering, [ATTACHED] badges, progress HUD & modals
+│       ├── worker.rs                  # Async reqwest HTTP client (chunked SHA-256 /fs/*, 20 GiB tar, redaction)
+│       ├── bridge.rs                  # Warm NDJSON-RPC daemon client with stderr drain & one-shot fallback
+│       ├── state.rs                   # Shared sessions.json (attached) / profiles.json / activity bus readers
 │       └── file_icons.rs              # Graphite palette constants, single-width badges & line highlighting
-└── tests/                             # Restructured offline pytest suite
+└── tests/                             # Offline pytest suite (unit + cross-module integration)
     ├── conftest.py                    # Shared state_dir fixtures & AST runtime template loaders
+    ├── test_onboarding.py             # kgsh init, 8-layer doctor, kgsh setup JSON/TOML & secret scrubbing
+    ├── test_attach.py                 # SSRF IP-pinning, RFC 6455 TLS WS bootstrap, proxy redaction & safe detach
+    ├── test_transfer_and_vault.py     # Chunked upload/download SHA-256, 20 GiB tar, RAM SecretsVault & PTY sync
+    ├── test_bridge_daemon.py          # Warm NDJSON-RPC bridge daemon, stderr drain & attached detach without creds
     ├── test_config_and_profiles.py    # Auth, slots, locking, profiles, accelerators & quota
     ├── test_launcher_and_lifecycle.py # Bootstrap bundle, provisioning resume & 3-tier shutdown
     ├── test_client_and_sync.py        # Idempotency, 404 fallbacks, secret-safe tar & Fail-Closed TUI bin
     ├── test_batch_engine.py           # Offline runner auto-harvest, Host SSE & log overlap stitching
     ├── test_remote_worker.py          # Worker sandbox, smart inspect, env scrubbing & PTY isolation
-    └── test_hub_bridge_and_mcp.py     # Kaggle Hub, activity spans, Rust JSON bridge & MCP stdio server
+    ├── test_hub_bridge_and_mcp.py     # Kaggle Hub, activity spans, MCP 2026 ToolAnnotations & progress
+    └── test_v11_integration.py        # Cross-module v1.1.0 smoke tests (doctor, attach+worker+client, secret CLI)
 ```

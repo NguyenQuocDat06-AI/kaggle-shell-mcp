@@ -30,7 +30,7 @@ use crate::bridge::PythonBridge;
 use crate::state::resolve_state_dir;
 
 #[derive(Parser, Debug)]
-#[command(name = "kgsh-tui", version = "1.0.1", about = "Native Rust 60-FPS Dual-Panel TUI Cockpit for kaggle-shell-mcp")]
+#[command(name = "kgsh-tui", version, about = "Native Rust 60-FPS Dual-Panel TUI Cockpit for kaggle-shell-mcp")]
 struct Cli {
     /// Initial worker slot to focus
     #[arg(short, long, default_value = "1")]

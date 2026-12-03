@@ -54,29 +54,34 @@ Xem số giờ Quota GPU (30h) & TPU (20h) hàng tuần, chuyển đổi / tắt
 }
 ```
 
-### 2. Cài CLI + mở ngay Rust TUI (`pip` / `uv`)
+### 2. Cài CLI, cấu hình 1 lệnh & mở ngay Rust TUI (`pip` / `uv`)
 
 ```powershell
 pip install kaggle-shell-mcp
 # hoặc: uv tool install kaggle-shell-mcp
 ```
 
-Điền `KAGGLE_USERNAME` và `KAGGLE_KEY` vào `.env` hoặc dùng sẵn `~/.kaggle/kaggle.json`, sau đó chạy:
+Chạy trình cài đặt nhanh (hoặc điền `KAGGLE_USERNAME` / `KAGGLE_KEY` vào `.env` / `~/.kaggle/kaggle.json`):
 
 ```powershell
-# Mở màn hình TUI Rust 60-FPS (lần đầu tự tải binary kgsh-tui dựng sẵn cho Windows, Linux x86_64/aarch64, macOS + kiểm tra SHA-256 Fail-Closed)
-kgsh ui
+# 1. Cài đặt token & xác thực trực tiếp (hỗ trợ KGAT_... hoặc legacy key)
+kgsh init
 
-# Hoặc thao tác trực tiếp bằng CLI:
-kgsh quota
-kgsh up -s 1
-kgsh shell -s 1
+# 2. Chẩn đoán 8 lớp không tốn Quota GPU (Python/SDK, Auth, Quota, Comp, Network, GitHub, TUI, Orphan GPU)
+kgsh doctor
+
+# 3. Tự động gắn MCP vào Claude / Cursor / Windsurf / Codex / Antigravity (có backup an toàn)
+kgsh setup cursor        # hoặc: claude, windsurf, codex, antigravity (--dry-run để xem trước)
+
+# 4. Mở màn hình TUI Rust 60-FPS (lần đầu tự tải binary kgsh-tui dựng sẵn + kiểm tra SHA-256 Fail-Closed)
+kgsh ui
 ```
 
-### Điểm mới nổi bật trong bản `v1.0.1`
-- **Hỗ trợ trọn vẹn Linux ARM64 (`aarch64` static `musl`) & Copy qua SSH (`OSC 52`)**: `kgsh ui` chạy mượt trên các máy chủ Ubuntu ARM64/x86_64 không có X11; `Ctrl+C`/`Ctrl+X`/`Ctrl+V` giữ nguyên văn bản qua `yank_buffer` nội bộ đồng thời đẩy clipboard về máy trạm qua chuỗi `OSC 52`.
-- **Bảo vệ dữ liệu & chống rò rỉ 30h Quota GPU**: Tự động thu gom `submission.csv` và `checkpoints/` từ `/tmp` về `/kaggle/working` khi kết thúc Offline Batch; khóa `Read-Only` khi file từ xa lớn hơn `256 KB` bị cắt cụt; cảnh báo khi bấm `Esc` chưa lưu; và cơ chế tắt máy 3 tầng (`kgsh down [-f]`) không bao giờ xóa mù `sessions.json` khi GPU vẫn đang chạy.
-- **Lọc tệp nhạy cảm tự động**: Chặn mặc định `.env`, `.env.*` (giữ `.env.example`), `kaggle.json`, khóa SSH/TLS và thư mục `kaggle_pull` khi đồng bộ lên Kaggle.
+### Điểm mới nổi bật trong bản `v1.1.0`
+- **Cài đặt 1 lệnh & Chẩn đoán 8 lớp (`kgsh init` / `doctor` / `setup`)**: Tự nhận diện username từ token `KGAT_...`, lưu `.env` an toàn (`0600`), kiểm tra toàn diện 8 tầng môi trường không tốn GPU và tự gắn cấu hình MCP cho 5 AI Client phổ biến.
+- **Gắn trực tiếp vào Kaggle Interactive Notebook đang mở (`kgsh attach` & MCP `kaggle_attach` — 14 công cụ MCP)**: Cắm trực tiếp URL Jupyter Proxy của notebook đang chạy vào một slot (`kgsh attach <url> -s 1`) qua kết nối TLS WebSocket IP-pinned chống SSRF, hiển thị huy hiệu `[ATTACHED]` trên TUI, và `kgsh down` chỉ tách kết nối an toàn mà không xóa notebook. Toàn bộ **14 MCP tools** hỗ trợ chuẩn **MCP 2026 `ToolAnnotations`** + tiến độ trực tiếp (`ctx.report_progress`) cho `kaggle_up`.
+- **Truyền tải phân mảnh đa GB có SHA-256 & Két bí mật trên RAM (`SecretsVault`)**: Đẩy/kéo file lớn ổn định qua tunnel bằng từng mảnh `16 MiB` kiểm tra `SHA-256` (`/fs/upload_chunk`, `/fs/download_range`, hỗ trợ tar streaming tới `20 GiB`) kèm thanh tiến trình `MB / tổng (%)` và bấm `Esc` hủy tức thì trong TUI. Nạp khóa API (`WANDB_API_KEY`, `HF_TOKEN`, ...) trực tiếp vào RAM worker qua `kgsh secret set/list/clear` — không bao giờ ghi xuống ổ đĩa và tự động che (redact) trong log/output.
+- **TUI phản hồi tức thì (`bridge.py --daemon`) & Trình soạn thảo Editor v2**: Sidecar NDJSON-RPC giữ sẵn tiến trình Python giúp thao tác Kaggle Hub/Quota/Boot giảm xuống dưới 100ms; `FileEditor` bổ sung **Undo/Redo** (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`), **Tìm kiếm Unicode** (`Ctrl+F`, `Enter`/`F3`, `Shift+F3`), và tính toán độ rộng hiển thị chuẩn `unicode-width` cho dấu tiếng Việt & ký tự CJK.
 
 ### 3. Build từ mã nguồn GitHub (Dành cho developer)
 
@@ -97,30 +102,40 @@ cargo build --release --manifest-path tui/Cargo.toml
 | :--- | :--- | :--- |
 | **Toàn cục** | `F1` / `F2` / `F3` / `F4` | Chuyển nhanh Preset: `Cockpit` · `Dual Files` · `Jobs & GPU` · `Kaggle Hub` |
 | | `Tab` / `Alt+←` `Alt+→` | Đổi focus panel `TRÁI <-> PHẢI` |
-| | `Ctrl+W` / `F5` / `Ctrl+K` / `?` | Quản lý Slot & Quota / Boot Profiles / Command Palette / Trợ giúp |
-| | `z` / `m` / `a` / `T` | Phóng to 100% panel / Đổi nội dung panel / Menu ngữ cảnh / Ẩn-hiện Telemetry |
+| | `Ctrl+W` / `F5` / `Ctrl+K` / `?` | Quản lý Slot (`[ATTACHED]`) & Quota / Boot Profiles / Command Palette / Trợ giúp |
+| | `z` / `m` / `a` / `T` / `Esc` | Phóng to 100% panel / Đổi nội dung panel / Menu ngữ cảnh / Telemetry / Hủy truyền file |
 | | `F8` | Bật/tắt chế độ chuột TUI để bôi đen native của Windows Terminal |
 | **Chọn & Copy** | `Shift` / `Ctrl+Shift` + `↑↓←→` | Bôi chọn văn bản sạch trong `FileEditor`, `Shell`, `Logs`, `PreviewDrawer` & ô nhập |
 | | Kéo chuột trái | Bôi và tự copy nội dung sạch (tự cắt viền `│` và số dòng) |
+| **Editor v2** | `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) | Hoàn tác / Làm lại (lịch sử 100 bước; chuẩn độ rộng Unicode cho tiếng Việt & CJK) |
+| | `Ctrl+F` · `Enter` / `F3` · `Shift+F3` | Mở thanh Tìm kiếm · Khớp kế tiếp · Khớp trước (`Esc` đóng thanh Tìm kiếm trước) |
 | **Shell (`F1`)** | `i` / `Enter` · `:run <lệnh>` · `Alt+Enter` | Vào chế độ gõ lệnh · Chạy vòng lặp `for`/train stream output trực tiếp |
 | **Files (`F2`)** | `←` / `→` · `Enter` · `v` | Lên thư mục cha (nhớ con trỏ) / Vào thư mục hoặc Preview (2× mở Editor) / Drawer |
-| | `Space` / `Shift+A` / `t` / `c` `x` `p` | Đánh dấu / Chọn hết / Đẩy-kéo qua panel đối diện / Clipboard chéo |
+| | `Space` / `Shift+A` / `t` / `c` `x` `p` | Đánh dấu / Chọn hết / Truyền phân mảnh có tiến trình `MB/%` / Clipboard chéo |
 | | `n` / `N` / `R` / `d` / `/` / `u` / `Shift+X` | Tạo file / Tạo thư mục / Đổi tên / Xóa (2×) / Tìm kiếm / `DU%` / Chạy script xem Live Logs |
 
 ---
 
-## Quy trình mẫu 2 máy GPU & Competition khóa mạng
+## Quy trình mẫu (Multi-GPU, Attach Notebook, Secrets RAM & Competition)
 
 ```powershell
-# 1. Chạy song song 2 máy T4x2 (4 GPU = 60 GB VRAM) và chia 4 experiment
+# 1. Chạy song song 2 máy T4x2 (4 GPU = 60 GB VRAM), nạp secret trên RAM & chia experiment
 kgsh up -s 1,2
+kgsh secret set --from-env WANDB_API_KEY -s 1
+kgsh secret list -s 1
 kgsh push .\my_app /kaggle/working -s 1
 kgsh push .\my_app /kaggle/working -s 2
 kgsh spawn -s 1 --gpus 0 "python my_app/train.py --seed 1" --name s1g0
 kgsh spawn -s 1 --gpus 1 "python my_app/train.py --seed 2" --name s1g1
+kgsh secret clear -s 1
 kgsh down -s all
 
-# 2. Đẩy chạy Competition khóa mạng (L4x4 / RTX Pro 6000) & đọc live log qua Host SSE
+# 2. Gắn vào Kaggle Interactive Notebook đang mở (không tốn thêm slot commit, tách an toàn)
+kgsh attach "https://<proxy-host>/k/<id>/<token>/proxy" -s 1
+kgsh ui -s 1
+kgsh down -s 1
+
+# 3. Đẩy chạy Competition khóa mạng (L4x4 / RTX Pro 6000) & đọc live log qua Host SSE
 kgsh wheels peft bitsandbytes --slug lora --py 312
 kgsh batch-run "torchrun --nproc_per_node=4 train.py" --path .\solution -a rtx6000 --comp ten-cuoc-thi --wheels ten_ban/kgsh-wheels-lora
 kgsh batch-logs -s batch-1 --tail 80
