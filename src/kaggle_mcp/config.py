@@ -172,6 +172,7 @@ class ActiveSession:
     competition: str = ""
     enable_internet: bool = True
     status: str = ""  # "" | "provisioning" | "ready" | "unreachable"
+    attached: bool = False
 
     @property
     def base_url(self) -> str:
