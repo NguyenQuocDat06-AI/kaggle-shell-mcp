@@ -894,3 +894,134 @@ def test_setup_mcp_refresh_preserves_existing_kgsh_env_and_rotates_legacy_to_kga
     assert env2["KAGGLE_MCP_HOME"] == "/custom/home"
     assert "KGAT_rotated_token_555" not in json.dumps(res2)
 
+
+def test_init_wizard_new_kgat_token_prefers_api_username_over_stale_kaggle_json(
+    tmp_path: Path,
+    isolated_state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_kaggle_env(monkeypatch, tmp_path)
+    kdir = Path(os.environ["KAGGLE_CONFIG_DIR"])
+    (kdir / "kaggle.json").write_text(
+        json.dumps({"username": "old_stale_account", "key": "oldlegacyhex0123456"}),
+        encoding="utf-8",
+    )
+
+    resolved_calls: list[str] = []
+
+    def _fake_resolve(secret: str) -> str:
+        resolved_calls.append(secret)
+        return "fresh_kgat_account"
+
+    monkeypatch.setattr(onboarding, "_resolve_username_via_api", _fake_resolve)
+    monkeypatch.setattr(onboarding, "get_kaggle_api", lambda s: SimpleNamespace())
+    monkeypatch.setattr(onboarding, "fetch_quota_summary", lambda s: _sample_quota(username=s.kaggle_username))
+
+    new_secret = "KGAT_switched_account_token_42"
+    res = onboarding.run_init_wizard(
+        non_interactive=True,
+        key=new_secret,
+        target_env=isolated_state_dir / ".env",
+    )
+    assert res["ok"] is True
+    assert res["username"] == "fresh_kgat_account"
+    assert resolved_calls == [new_secret]
+
+    # Interactive mode also offers newly resolved account rather than stale kaggle.json user
+    prompts: list[str] = []
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": new_secret)
+
+    def _fake_input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return ""
+
+    monkeypatch.setattr("builtins.input", _fake_input)
+    res_interactive = onboarding.run_init_wizard(
+        non_interactive=False,
+        target_env=isolated_state_dir / ".env2",
+    )
+    assert res_interactive["ok"] is True
+    assert res_interactive["username"] == "fresh_kgat_account"
+    assert any("fresh_kgat_account" in p for p in prompts)
+
+
+def test_write_file_atomic_posix_uses_o_excl_nonce_and_handles_short_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dest = tmp_path / "secure.json"
+    open_records: list[tuple[str, int, int]] = []
+    write_chunks: list[int] = []
+
+    real_open = os.open
+    real_write = os.write
+
+    def _fake_open(path: str, flags: int, mode: int = 0o777) -> int:
+        open_records.append((path, flags, mode))
+        return real_open(path, flags | getattr(os, "O_BINARY", 0), mode)
+
+    def _short_write(fd: int, data: Any) -> int:
+        raw = bytes(data)
+        chunk = raw[:7]
+        written = real_write(fd, chunk)
+        write_chunks.append(written)
+        return written
+
+    monkeypatch.setattr(onboarding, "_is_posix", lambda: True)
+    monkeypatch.setattr(onboarding.os, "open", _fake_open)
+    monkeypatch.setattr(onboarding.os, "write", _short_write)
+    monkeypatch.setattr(onboarding.os, "chmod", lambda p, m: None)
+
+    payload = b'{"mcpServers": {"kgsh": {"command": "uvx", "args": ["--from", "kaggle-shell-mcp", "kgsh"]}}}\n'
+    onboarding._write_file_atomic(dest, payload, mode=0o600)
+    onboarding._write_file_atomic(dest, payload, mode=0o600)
+
+    assert dest.read_bytes() == payload
+    assert len(open_records) == 2
+    # Distinct random-nonce temp filenames and strict O_EXCL | O_CREAT | O_WRONLY
+    assert open_records[0][0] != open_records[1][0]
+    for _path, flags, mode in open_records:
+        assert flags & os.O_EXCL
+        assert flags & os.O_CREAT
+        assert flags & os.O_WRONLY
+        assert mode == 0o600
+    # Confirmed multi-iteration short-write loop occurred
+    assert len(write_chunks) > 4
+
+
+def test_doctor_catches_systemexit_in_quota_competition_and_orphans(
+    tmp_path: Path,
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_kaggle_env(monkeypatch, tmp_path)
+
+    class ExitingApi:
+        def competition_list_files(self, slug: str, page_size: int = 1):
+            raise SystemExit(1)
+
+        def kernels_list(self, mine: bool = False):
+            raise SystemExit(1)
+
+    def _exiting_quota(s: Settings):
+        raise SystemExit(1)
+
+    monkeypatch.setattr(onboarding, "get_kaggle_api", lambda s: ExitingApi())
+    monkeypatch.setattr(onboarding, "fetch_quota_summary", _exiting_quota)
+    monkeypatch.setattr(
+        onboarding,
+        "_probe_http_endpoint",
+        lambda url, timeout=5.0: {"ok": True, "status_code": 200, "elapsed_ms": 8, "error": ""},
+    )
+
+    report = onboarding.run_doctor(settings=sample_settings, check_network=True, competition="titanic")
+    by_id = {c["id"]: c for c in report["checks"]}
+
+    assert report["ok"] is False
+    assert report["summary"]["total"] == 8
+    assert by_id["kaggle_api"]["status"] == "fail"
+    assert by_id["competition"]["status"] == "fail"
+    assert by_id["orphan_kernels"]["status"] == "warn"
+
+

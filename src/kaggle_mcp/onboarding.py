@@ -9,6 +9,7 @@ import importlib.metadata
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import sys
@@ -240,14 +241,22 @@ def _is_posix() -> bool:
 def _write_file_atomic(dest_path: Path, data: bytes, *, mode: int | None = None) -> None:
     """Atomically write bytes to `dest_path` without chmod'ing its parent directory."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest_path.with_name(f".{dest_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    nonce = secrets.token_hex(6)
+    tmp_path = dest_path.with_name(f".{dest_path.name}.{os.getpid()}.{threading.get_ident()}.{nonce}.tmp")
     posix_mode = 0o600 if mode is None else (mode & 0o777)
     is_posix = _is_posix()
     try:
         if is_posix:
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, posix_mode)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            fd = os.open(str(tmp_path), flags, posix_mode)
             try:
-                os.write(fd, data)
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError(f"Short write to {tmp_path}: wrote {written}/{len(view)} bytes")
+                    written += n
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -463,7 +472,10 @@ def run_init_wizard(
                 }
 
             if not resolved_user:
-                auto_user = cand_user or _resolve_username_via_api(resolved_key)
+                if resolved_key.startswith("KGAT_") and resolved_key != cand_secret:
+                    auto_user = _resolve_username_via_api(resolved_key) or cand_user
+                else:
+                    auto_user = cand_user or _resolve_username_via_api(resolved_key)
                 if auto_user:
                     entered_user = input(f"Kaggle username [{auto_user}]: ").strip()
                     resolved_user = entered_user or auto_user
@@ -496,7 +508,10 @@ def run_init_wizard(
                 ),
             }
         if not resolved_user:
-            resolved_user = cand_user or _resolve_username_via_api(resolved_key)
+            if resolved_key.startswith("KGAT_") and resolved_key != cand_secret:
+                resolved_user = _resolve_username_via_api(resolved_key) or cand_user
+            else:
+                resolved_user = cand_user or _resolve_username_via_api(resolved_key)
         if not resolved_user:
             return {
                 "ok": False,
@@ -854,6 +869,14 @@ def _check_kaggle_api_and_quota(
         )
     try:
         qdata = fetch_quota_summary(settings)
+    except SystemExit:
+        return _make_check(
+            "kaggle_api",
+            "Kaggle API & Quota",
+            "fail",
+            "Kaggle SDK authentication exited during quota check.",
+            hint="Kaggle API rejected your credentials. Run 'kgsh init' to update them.",
+        )
     except Exception as exc:
         err = _scrub_secrets(str(exc), settings.kaggle_secret)
         low = err.lower()
@@ -944,6 +967,15 @@ def _check_competition_rules(
             "Competition Rules",
             "pass",
             f"Rules accepted & files accessible for '{slug}'",
+            meta={"competition": slug},
+        )
+    except SystemExit:
+        return _make_check(
+            "competition",
+            "Competition Rules",
+            "fail",
+            f"Kaggle SDK authentication exited while checking competition '{slug}'",
+            hint="Run 'kgsh init' to refresh your Kaggle credentials.",
             meta={"competition": slug},
         )
     except Exception as exc:
@@ -1116,6 +1148,16 @@ def _check_orphan_kernels(
     try:
         with protect_stdout():
             kernels = api.kernels_list(mine=True) or []
+    except SystemExit:
+        return (
+            _make_check(
+                "orphan_kernels",
+                "Orphan Running GPU Kernels",
+                "warn",
+                "Kaggle SDK authentication exited while listing remote kernels.",
+            ),
+            [],
+        )
     except Exception as exc:
         return (
             _make_check(
