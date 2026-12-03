@@ -105,9 +105,14 @@ pub(super) fn render_pane(f: &mut Frame, app: &mut App, side: Side, area: Rect) 
                 },
                 Style::default().fg(if is_active { TEXT } else { MUTED }),
             ));
+            let att = if app.active_session().map(|s| s.attached).unwrap_or(false) {
+                " [ATTACHED]"
+            } else {
+                ""
+            };
             (
                 PaneTag::Remote,
-                format!(" {} Remote (slot={}) ", dot, app.current_slot),
+                format!(" {} Remote (slot={}{}) ", dot, app.current_slot, att),
                 if ro {
                     if app.zoomed && is_active { " [RO] [ZOOM] ".into() } else { " [RO] ".into() }
                 } else if app.zoomed && is_active {

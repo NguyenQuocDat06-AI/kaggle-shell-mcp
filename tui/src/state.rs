@@ -25,6 +25,8 @@ pub struct ActiveSession {
     pub competition: String,
     pub enable_internet: bool,
     pub status: String,
+    #[serde(default)]
+    pub attached: bool,
 }
 
 impl ActiveSession {
@@ -409,6 +411,41 @@ mod tests {
         let evs = read_mcp_flow_events(&dir, 900.0);
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].tool, "term_exec");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_attached_session_deserialization_and_default() {
+        let dir = temp_dir("attached");
+        let sess_json = r#"{
+          "slots": {
+            "1": {
+              "session_id": "legacy_sess",
+              "worker_token": "tok1",
+              "tunnel_url": "https://legacy.trycloudflare.com",
+              "slot": "1",
+              "accelerator": "NvidiaTeslaT4"
+            },
+            "2": {
+              "session_id": "attached_sess",
+              "worker_token": "tok2",
+              "tunnel_url": "https://kkb-production.jupyter-proxy.kaggle.net/k/12345/secret/proxy/8765",
+              "slot": "2",
+              "mode": "live",
+              "accelerator": "NvidiaL4",
+              "attached": true
+            }
+          }
+        }"#;
+        fs::write(dir.join("sessions.json"), sess_json).unwrap();
+        let loaded = load_all_sessions(&dir);
+        assert_eq!(loaded.len(), 2);
+        assert!(!loaded["1"].attached);
+        assert!(loaded["2"].attached);
+        assert_eq!(
+            loaded["2"].base_url(),
+            "https://kkb-production.jupyter-proxy.kaggle.net/k/12345/secret/proxy/8765"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

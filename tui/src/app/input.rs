@@ -165,6 +165,10 @@ impl App {
                     self.input_focus = InputFocus::None;
                     return;
                 }
+                if !self.transfer_cancels.is_empty() {
+                    self.cancel_active_transfers();
+                    return;
+                }
                 match self.pane_mut(self.active_side) {
                     PaneKind::RemoteFiles(ref mut rp) => {
                         if rp.find_active {
@@ -881,6 +885,12 @@ impl App {
         }
         let is_repeat = key.kind == KeyEventKind::Repeat;
         if key.code == KeyCode::Esc {
+            if let Some(Modal::FileEditor(ref mut m)) = self.modal {
+                if m.find_open {
+                    m.find_open = false;
+                    return;
+                }
+            }
             let dirty_guard = match self.modal {
                 Some(Modal::FileEditor(ref mut m)) if m.dirty && !m.confirm_discard => {
                     m.confirm_discard = true;
@@ -1182,6 +1192,7 @@ impl App {
                                     m.dirty = false;
                                     m.confirm_discard = false;
                                     m.is_new = false;
+                                    m.mark_history_dirty_after_save();
                                     self.reload_all_local_panes();
                                     self.notify(format!("Saved local {}", p), false);
                                 }
@@ -1222,6 +1233,77 @@ impl App {
                         });
                         return;
                     }
+                    KeyCode::Char('f' | 'F') if ctrl => {
+                        m.find_open = true;
+                        m.focus_path = false;
+                        if let Some(sel) = m.selected_text() {
+                            if !sel.contains('\n') && !sel.is_empty() {
+                                m.find_query.set(sel);
+                            }
+                        }
+                        m.find_query.select_all();
+                        m.recompute_find_matches();
+                        m.find_jump_nearest();
+                    }
+                    KeyCode::F(3) => {
+                        if !m.find_query.value.is_empty() {
+                            if shift {
+                                m.find_prev();
+                            } else {
+                                m.find_next();
+                            }
+                        }
+                    }
+                    _ if m.find_open => {
+                        match key.code {
+                            KeyCode::Enter => {
+                                if shift {
+                                    m.find_prev();
+                                } else {
+                                    m.find_next();
+                                }
+                            }
+                            KeyCode::Up => {
+                                m.find_prev();
+                            }
+                            KeyCode::Down => {
+                                m.find_next();
+                            }
+                            _ => {
+                                let yank = self.yank_buffer.clone();
+                                match apply_text_field_key(&mut m.find_query, key, &yank) {
+                                    TextFieldKeyOutcome::Changed => {
+                                        m.recompute_find_matches();
+                                        m.find_jump_nearest();
+                                    }
+                                    TextFieldKeyOutcome::Cut(t) => {
+                                        m.recompute_find_matches();
+                                        m.find_jump_nearest();
+                                        self.notify_copied_text(&t);
+                                    }
+                                    TextFieldKeyOutcome::Copied(t) => {
+                                        self.notify_copied_text(&t);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('z' | 'Z') if ctrl && !shift && !m.focus_path => {
+                        if !m.readonly && !m.undo() {
+                            self.notify("Nothing to undo", false);
+                        }
+                    }
+                    KeyCode::Char('y' | 'Y') if ctrl && !m.focus_path => {
+                        if !m.readonly && !m.redo() {
+                            self.notify("Nothing to redo", false);
+                        }
+                    }
+                    KeyCode::Char('z' | 'Z') if ctrl && shift && !m.focus_path => {
+                        if !m.readonly && !m.redo() {
+                            self.notify("Nothing to redo", false);
+                        }
+                    }
                     KeyCode::Char('c' | 'C') if ctrl => {
                         if m.focus_path {
                             let txt = m.path.selected_text().unwrap_or_else(|| m.path.value.clone());
@@ -1245,10 +1327,14 @@ impl App {
                             }
                         } else if !m.readonly {
                             if let Some(sel) = m.selected_text() {
+                                m.push_undo_snapshot();
                                 self.notify_copied_text(&sel);
                                 m.delete_selection();
                                 m.dirty = true;
                                 m.confirm_discard = false;
+                                if !m.find_query.value.is_empty() {
+                                    m.recompute_find_matches();
+                                }
                             }
                         }
                     }
@@ -1302,6 +1388,7 @@ impl App {
                                     let clean: String = clip.replace("\r\n", "\n").lines().collect::<Vec<_>>().join(" ");
                                     m.path.insert_str(&clean);
                                 } else {
+                                    m.push_undo_snapshot();
                                     m.delete_selection();
                                     for (idx, chunk) in clip.replace("\r\n", "\n").split('\n').enumerate() {
                                         if idx > 0 { editor_newline(&mut m); }
@@ -1309,6 +1396,9 @@ impl App {
                                     }
                                     m.dirty = true;
                                     m.confirm_discard = false;
+                                    if !m.find_query.value.is_empty() {
+                                        m.recompute_find_matches();
+                                    }
                                 }
                             }
                         }
@@ -1318,9 +1408,13 @@ impl App {
                         m.focus_path = false;
                     }
                     KeyCode::Tab if !m.readonly => {
+                        m.push_undo_snapshot();
                         editor_insert_str(&mut m, "    ");
                         m.dirty = true;
                         m.confirm_discard = false;
+                        if !m.find_query.value.is_empty() {
+                            m.recompute_find_matches();
+                        }
                     }
                     _ if m.focus_path => {
                         if key.code == KeyCode::Enter || (key.code == KeyCode::Down && !shift) {
@@ -1452,25 +1546,41 @@ impl App {
                         }
                     }
                     KeyCode::Enter if !m.readonly => {
+                        m.push_undo_snapshot();
                         editor_newline(&mut m);
                         m.dirty = true;
                         m.confirm_discard = false;
+                        if !m.find_query.value.is_empty() {
+                            m.recompute_find_matches();
+                        }
                     }
                     KeyCode::Backspace if !m.readonly => {
+                        m.push_undo_snapshot();
                         editor_backspace(&mut m);
                         m.dirty = true;
                         m.confirm_discard = false;
+                        if !m.find_query.value.is_empty() {
+                            m.recompute_find_matches();
+                        }
                     }
                     KeyCode::Delete if !m.readonly => {
+                        m.push_undo_snapshot();
                         editor_delete(&mut m);
                         m.dirty = true;
                         m.confirm_discard = false;
+                        if !m.find_query.value.is_empty() {
+                            m.recompute_find_matches();
+                        }
                     }
                     KeyCode::Char(c) if !m.readonly && !ctrl => {
+                        m.push_undo_snapshot();
                         let mut s = [0u8; 4];
                         editor_insert_str(&mut m, c.encode_utf8(&mut s));
                         m.dirty = true;
                         m.confirm_discard = false;
+                        if !m.find_query.value.is_empty() {
+                            m.recompute_find_matches();
+                        }
                     }
                     _ => {}
                 }
@@ -1780,12 +1890,19 @@ impl App {
         if let Some(ref mut modal) = self.modal {
             match modal {
                 Modal::FileEditor(ref mut m) => {
+                    if m.find_open {
+                        m.find_query.insert_str(&one_line);
+                        m.recompute_find_matches();
+                        m.find_jump_nearest();
+                        return;
+                    }
                     if m.readonly {
                         return;
                     }
                     if m.focus_path {
                         m.path.insert_str(&one_line);
                     } else {
+                        m.push_undo_snapshot();
                         m.delete_selection();
                         for (idx, chunk) in sanitized.split('\n').enumerate() {
                             if idx > 0 {
@@ -1796,6 +1913,9 @@ impl App {
                         }
                         m.dirty = true;
                         m.confirm_discard = false;
+                        if !m.find_query.value.is_empty() {
+                            m.recompute_find_matches();
+                        }
                     }
                 }
                 Modal::Workers(ref mut m) if m.tab == 1 => {

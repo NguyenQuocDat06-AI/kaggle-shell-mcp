@@ -1,7 +1,7 @@
 //! Universal Dual-Panel Workbench (`LEFT | RIGHT`) with Yazi/TermSCP-inspired File UX, `NAV`/`INPUT` modes & Context Actions.
 
 use ratatui::layout::Rect;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -11,7 +11,7 @@ use crate::state::{
     load_all_sessions, load_profiles, mcp_flow_mtime_ns, normalize_slot, read_local_activities,
     read_mcp_flow_events, ActiveSession, ActivityEvent,
 };
-use crate::worker::{GpuProcess, InspectResult, JobInfo, WorkerHttpClient, WorkerStatus};
+use crate::worker::{CancelToken, GpuProcess, InspectResult, JobInfo, WorkerHttpClient, WorkerStatus};
 
 mod actions;
 mod input;
@@ -22,7 +22,9 @@ mod tests;
 mod text;
 mod types;
 
-pub use text::{EditorModalState, TextField};
+#[cfg(test)]
+pub use text::MAX_UNDO_HISTORY;
+pub use text::{display_width_up_to, visual_col_to_char_idx, EditorModalState, TextField};
 pub use types::*;
 
 use regex::Regex;
@@ -46,6 +48,8 @@ pub struct App {
     pub preview_pending: Option<(Side, String, Instant)>,
     pub file_clipboard: Option<FileClipboard>,
     pub active_tasks: Vec<(u64, String)>,
+    pub active_transfers: Vec<ActiveTransfer>,
+    pub transfer_cancels: HashMap<u64, CancelToken>,
     pub next_task_id: u64,
     pub last_click: Option<(Side, usize, Instant)>,
     pub screen_buf: Option<ratatui::buffer::Buffer>,
@@ -148,6 +152,8 @@ impl App {
             preview_pending: None,
             file_clipboard: None,
             active_tasks: Vec::new(),
+            active_transfers: Vec::new(),
+            transfer_cancels: HashMap::new(),
             next_task_id: 1,
             last_click: None,
             screen_buf: None,
@@ -226,6 +232,19 @@ impl App {
 
     pub fn end_task(&mut self, id: u64) {
         self.active_tasks.retain(|(tid, _)| *tid != id);
+        self.active_transfers.retain(|tr| tr.task_id != id);
+        self.transfer_cancels.remove(&id);
+    }
+
+    pub fn cancel_active_transfers(&mut self) -> bool {
+        if self.transfer_cancels.is_empty() {
+            return false;
+        }
+        for tok in self.transfer_cancels.values() {
+            tok.cancel();
+        }
+        self.notify("Cancelling active transfer...", false);
+        true
     }
 
     pub fn capture_screen_snapshot(&mut self, buf: &ratatui::buffer::Buffer) {
@@ -529,7 +548,12 @@ impl App {
                 self.rtt_ms = Some(rtt_ms);
                 self.poll_fail_count = 0;
                 self.poll_backoff_until = None;
-                self.status_line = format!("ONLINE · Slot {} · {:.0}ms", slot, rtt_ms);
+                let attached_tag = if self.active_session().map(|s| s.attached).unwrap_or(false) {
+                    " [ATTACHED]"
+                } else {
+                    ""
+                };
+                self.status_line = format!("ONLINE{} · Slot {} · {:.0}ms", attached_tag, slot, rtt_ms);
                 self.worker_status = payload.status;
                 self.gpu_procs = self.worker_status.gpu_processes.clone();
                 if self.selected_gpu_proc_idx >= self.gpu_procs.len() {
@@ -632,7 +656,8 @@ impl App {
                 let secs = (self.poll_fail_count * 2).min(10) as u64;
                 self.poll_backoff_until = Some(Instant::now() + Duration::from_secs(secs));
                 self.status_line = format!("Connecting: {}", message);
-                if tunnel_down && self.poll_fail_count == 1 {
+                let is_attached = self.active_session().map(|s| s.attached).unwrap_or(false);
+                if tunnel_down && self.poll_fail_count == 1 && !is_attached {
                     self.spawn_refresh_endpoint(slot);
                 }
             }
@@ -765,6 +790,7 @@ impl App {
                             m.dirty = false;
                             m.confirm_discard = false;
                             m.is_new = false;
+                            m.mark_history_dirty_after_save();
                         }
                     }
                     self.notify(format!("Saved {}", path), false);
@@ -833,6 +859,40 @@ impl App {
                 if refresh_local {
                     self.reload_all_local_panes();
                 }
+            }
+            AppMsg::TransferProgress {
+                task_id,
+                bytes_done,
+                bytes_total,
+            } => {
+                let mut updated_label: Option<String> = None;
+                if let Some(tr) = self
+                    .active_transfers
+                    .iter_mut()
+                    .find(|t| t.task_id == task_id)
+                {
+                    tr.bytes_done = bytes_done;
+                    tr.bytes_total = bytes_total;
+                    if bytes_total > 0 {
+                        let pct = ((bytes_done as f64 / bytes_total as f64) * 100.0).clamp(0.0, 100.0);
+                        updated_label = Some(format!(
+                            "{} {:.1}/{:.1}MB ({:.0}%)",
+                            tr.label,
+                            bytes_done as f64 / (1024.0 * 1024.0),
+                            bytes_total as f64 / (1024.0 * 1024.0),
+                            pct
+                        ));
+                    }
+                }
+                if let Some(lbl) = updated_label {
+                    if let Some((_, task_lbl)) = self.active_tasks.iter_mut().find(|(id, _)| *id == task_id) {
+                        *task_lbl = lbl;
+                    }
+                }
+            }
+            AppMsg::TransferCancelled { task_id, msg } => {
+                self.end_task(task_id);
+                self.notify(msg, false);
             }
             AppMsg::HubSearchDone(items) => {
                 self.hub_items = items;

@@ -42,7 +42,8 @@ fn modal_box(f: &mut Frame, rects: &mut UiRects, area: Rect, title: &str) -> Rec
 pub(super) fn render_modal(f: &mut Frame, app: &mut App, screen: Rect) {
     if let Some(Modal::FileEditor(ref mut m)) = app.modal {
         let area = centered_rect(86, 82, screen);
-        let view_h = area.height.saturating_sub(4).max(1) as usize;
+        let chrome_rows = if m.find_open { 5 } else { 4 };
+        let view_h = area.height.saturating_sub(chrome_rows).max(1) as usize;
         if !app.editor_mouse_selecting {
             m.ensure_scroll(view_h);
         }
@@ -183,9 +184,14 @@ fn render_workers_modal(f: &mut Frame, app: &mut App, m: &WorkersModalState, are
             .enumerate()
             .map(|(i, r)| {
                 let st = if i == m.cluster_selected { Style::default().bg(SEL_BG).fg(Color::White) } else { Style::default() };
+                let mode_cell = if r.attached {
+                    Cell::from("[ATTACHED]").style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+                } else {
+                    Cell::from(r.mode.clone())
+                };
                 Row::new([
                     Cell::from(if r.slot == app.current_slot { format!("* {}", r.slot) } else { r.slot.clone() }),
-                    Cell::from(r.mode.clone()),
+                    mode_cell,
                     Cell::from(r.accelerator.clone()),
                     Cell::from(r.state.clone()),
                     Cell::from(r.compute.clone()),
@@ -201,8 +207,8 @@ fn render_workers_modal(f: &mut Frame, app: &mut App, m: &WorkersModalState, are
             Table::new(
                 rows,
                 [
-                    Constraint::Length(7), Constraint::Length(6), Constraint::Length(14),
-                    Constraint::Length(9), Constraint::Percentage(22), Constraint::Length(10),
+                    Constraint::Length(7), Constraint::Length(10), Constraint::Length(14),
+                    Constraint::Length(9), Constraint::Percentage(20), Constraint::Length(10),
                     Constraint::Length(10), Constraint::Length(8), Constraint::Length(8),
                 ],
             )
@@ -279,23 +285,73 @@ fn render_editor_modal(f: &mut Frame, rects: &mut UiRects, m: &EditorModalState,
         base_title
     };
     let inner = modal_box(f, rects, area, &title);
+    let constraints = if m.find_open {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ]
+    } else {
+        vec![Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)])
+        .constraints(constraints)
         .split(inner);
-    rects.editor_path_rect = chunks[0];
-    rects.editor_body_rect = chunks[1];
+    let path_area = chunks[0];
+    let (find_area, body_area, hint_area) = if m.find_open {
+        (Some(chunks[1]), chunks[2], chunks[3])
+    } else {
+        (None, chunks[1], chunks[2])
+    };
+    rects.editor_path_rect = path_area;
+    rects.editor_body_rect = body_area;
     rects.editor_code_rect = Rect::new(
-        chunks[1].x.saturating_add(7),
-        chunks[1].y,
-        chunks[1].width.saturating_sub(7),
-        chunks[1].height,
+        body_area.x.saturating_add(7),
+        body_area.y,
+        body_area.width.saturating_sub(7),
+        body_area.height,
     );
-    f.render_widget(Paragraph::new(field_line_tf("Path", &m.path, m.focus_path)), chunks[0]);
-    let h = chunks[1].height as usize;
+    f.render_widget(Paragraph::new(field_line_tf("Path", &m.path, m.focus_path)), path_area);
+
+    if let Some(fa) = find_area {
+        let count_txt = if m.find_query.value.is_empty() {
+            String::new()
+        } else if m.find_matches.is_empty() {
+            " [0/0]".to_string()
+        } else {
+            format!(" [{}/{}]", m.find_idx + 1, m.find_matches.len())
+        };
+        let count_col = if !m.find_query.value.is_empty() && m.find_matches.is_empty() {
+            WARN
+        } else {
+            ACCENT
+        };
+        let mut f_spans = vec![Span::styled(
+            " Find: ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )];
+        f_spans.extend(text_field_spans(
+            &m.find_query,
+            Style::default().fg(Color::White).bg(SEL_BG),
+        ));
+        if !count_txt.is_empty() {
+            f_spans.push(Span::styled(count_txt, Style::default().fg(count_col).add_modifier(Modifier::BOLD)));
+        }
+        f_spans.push(Span::styled(
+            "  (Enter/F3 next · Shift+F3 prev · Esc close)",
+            Style::default().fg(MUTED),
+        ));
+        f.render_widget(Paragraph::new(Line::from(f_spans)).style(Style::default().bg(SURFACE)), fa);
+    }
+
+    let h = body_area.height as usize;
     let start = m.scroll_row;
     let sel_range = m.selection_range();
     let sel_st = Style::default().bg(ACCENT).fg(Color::Black);
+    let find_cur_st = Style::default().bg(WARN).fg(Color::Black).add_modifier(Modifier::BOLD);
+    let find_other_st = Style::default().bg(SEL_BG).fg(Color::White);
     let lines: Vec<Line> = m
         .lines
         .iter()
@@ -330,34 +386,70 @@ fn render_editor_modal(f: &mut Frame, rects: &mut UiRects, m: &EditorModalState,
                     return Line::from(spans);
                 }
             }
+            if !m.find_matches.is_empty() {
+                let row_hits: Vec<(usize, usize, usize)> = m
+                    .find_matches
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &(r, _, _))| r == idx)
+                    .map(|(mi, &(_, sc, ec))| (mi, sc, ec))
+                    .collect();
+                if !row_hits.is_empty() {
+                    let len = l.chars().count();
+                    let mut pos = 0usize;
+                    for (mi, sc, ec) in row_hits {
+                        let s = sc.max(pos).min(len);
+                        let e = ec.min(len);
+                        if s > pos {
+                            spans.push(Span::styled(char_slice(l, pos, s), base_st));
+                        }
+                        if e > s {
+                            let st = if mi == m.find_idx { find_cur_st } else { find_other_st };
+                            spans.push(Span::styled(char_slice(l, s, e), st));
+                        }
+                        pos = pos.max(e);
+                    }
+                    if pos < len {
+                        spans.push(Span::styled(char_slice(l, pos, len), base_st));
+                    }
+                    return Line::from(spans);
+                }
+            }
             spans.push(Span::styled(l.clone(), base_st));
             Line::from(spans)
         })
         .collect();
-    f.render_widget(Paragraph::new(lines), chunks[1]);
+    f.render_widget(Paragraph::new(lines), body_area);
 
-    if m.focus_path {
-        let cx = chunks[0].x.saturating_add(23 + m.path.cursor as u16).min(chunks[0].x + chunks[0].width.saturating_sub(1));
-        f.set_cursor_position((cx, chunks[0].y));
+    if let Some(fa) = find_area {
+        let vis = display_width_up_to(&m.find_query.value, m.find_query.cursor) as u16;
+        let cx = fa.x.saturating_add(7 + vis).min(fa.x + fa.width.saturating_sub(1));
+        f.set_cursor_position((cx, fa.y));
+    } else if m.focus_path {
+        let vis = display_width_up_to(&m.path.value, m.path.cursor) as u16;
+        let cx = path_area.x.saturating_add(23 + vis).min(path_area.x + path_area.width.saturating_sub(1));
+        f.set_cursor_position((cx, path_area.y));
     } else if !m.readonly && m.cur_row >= start && (m.cur_row - start) < h {
-        let cy = chunks[1].y + (m.cur_row - start) as u16;
-        let cx = chunks[1].x.saturating_add(7 + m.cur_col as u16).min(chunks[1].x + chunks[1].width.saturating_sub(1));
+        let cy = body_area.y + (m.cur_row - start) as u16;
+        let line_str = m.lines.get(m.cur_row).map(|s| s.as_str()).unwrap_or("");
+        let vis = display_width_up_to(line_str, m.cur_col) as u16;
+        let cx = body_area.x.saturating_add(7 + vis).min(body_area.x + body_area.width.saturating_sub(1));
         f.set_cursor_position((cx, cy));
     }
 
     let hint = if m.readonly {
         if m.readonly_reason.is_empty() {
-            " Read-Only · Shift/Drag Select · ^A All · ^C Copy · Esc Close".to_string()
+            " Read-Only · ^F Find · F3 Next · Shift/Drag Select · ^A All · ^C Copy · Esc Close".to_string()
         } else {
-            format!(" {} · ^A All · ^C Copy · Esc Close", m.readonly_reason)
+            format!(" {} · ^F Find · ^A All · ^C Copy · Esc Close", m.readonly_reason)
         }
     } else if m.confirm_discard {
         " [UNSAVED CHANGES] Press Esc again to discard, or ^S to save".to_string()
     } else {
-        " Shift/Drag Select · Tab Indent · ^A All · ^C Copy · ^X Cut · ^V Paste · ^S Save · Esc Close".to_string()
+        " ^Z/^Y Undo/Redo · ^F Find · F3 Next · Tab Indent · ^C/^X/^V · ^S Save · Esc Close".to_string()
     };
     let hint_col = if m.confirm_discard { WARN } else { MUTED };
-    f.render_widget(Paragraph::new(hint).style(Style::default().fg(hint_col)), chunks[2]);
+    f.render_widget(Paragraph::new(hint).style(Style::default().fg(hint_col)), hint_area);
 }
 
 fn render_path_action_modal(f: &mut Frame, rects: &mut UiRects, m: &PathActionModalState, area: Rect) {
@@ -384,7 +476,8 @@ fn render_path_action_modal(f: &mut Frame, rects: &mut UiRects, m: &PathActionMo
     ];
     f.render_widget(Paragraph::new(lines), inner);
     if inner.height >= 3 {
-        let cx = inner.x.saturating_add(23 + m.dst_path.cursor as u16).min(inner.x + inner.width.saturating_sub(1));
+        let vis = display_width_up_to(&m.dst_path.value, m.dst_path.cursor) as u16;
+        let cx = inner.x.saturating_add(23 + vis).min(inner.x + inner.width.saturating_sub(1));
         f.set_cursor_position((cx, inner.y + 2));
     }
 }
