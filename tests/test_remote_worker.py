@@ -37,6 +37,12 @@ def test_worker_template_compiles_cleanly_and_exposes_pty_routes() -> None:
     assert '"pty_live": STATE.pty_mgr.live_snapshot()' in src
     assert '"pty_sessions_live": STATE.pty_mgr.live_snapshots_by_session()' in src
     assert '"/term/interrupt"' in src
+    assert '"/fs/upload_chunk"' in src
+    assert '"/fs/download_range"' in src
+    assert '"/secrets/set"' in src
+    assert '"/secrets/list"' in src
+    assert '"/secrets/clear"' in src
+    assert "ATTACHED" in src
 
 
 def test_sandbox_guard_archive_inspect_and_disk_usage(tmp_path: Path) -> None:

@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import os
 import re
 import ssl
+import tempfile
 import threading
+import time
+import urllib.parse
 import uuid
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -26,18 +34,96 @@ from .launcher import (
     get_kernel_status,
     probe_worker_ping,
 )
-from .sync import pack_tar_gz, unpack_tar_gz
+from .sync import (
+    _ensure_no_symlink_escape,
+    estimate_local_sync_bytes,
+    is_secret_file,
+    pack_tar_gz,
+    pack_tar_gz_to_file,
+    unpack_tar_gz,
+    unpack_tar_gz_file,
+)
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_PROXY_PATH_TOKEN_RE = re.compile(r"(/k/\d+/)([^/?#\s\"']+)")
+_PROXY_QUERY_TOKEN_RE = re.compile(r"([?&]token=)([^&\s\"']+)", re.IGNORECASE)
+
+CHUNK_TRANSFER_BYTES = 16 * 1024 * 1024  # 16 MiB chunks (breaks Cloudflare 100MB/100s limits)
+CHUNK_MAX_RETRIES = 3
 
 
 class WorkerSessionStoppedError(RuntimeError):
     """Raised when the remote Kaggle worker has cleanly stopped or terminated."""
 
 
+class _LegacyTransferFallback(Exception):
+    """Internal signal to fall back to legacy /fs/upload or /fs/download on HTTP 404."""
+
+
+def _redact_proxy_url(text: str) -> str:
+    """Scrub Kaggle Jupyter proxy auth tokens from URLs and exception messages."""
+    if not text:
+        return text
+    cleaned = _PROXY_PATH_TOKEN_RE.sub(r"\1***", text)
+    return _PROXY_QUERY_TOKEN_RE.sub(r"\1***", cleaned)
+
+
+def _scrub_secret_values(text: str, values: Iterable[str]) -> str:
+    """Remove any secret values (longest-first) and proxy URL tokens from error text."""
+    out = _redact_proxy_url(text)
+    candidates = sorted({v for v in values if isinstance(v, str) and len(v) >= 4}, key=len, reverse=True)
+    for val in candidates:
+        if val in out:
+            out = out.replace(val, "***REDACTED***")
+        stripped = val.strip()
+        if len(stripped) >= 4 and stripped in out:
+            out = out.replace(stripped, "***REDACTED***")
+    return out
+
+
+def _validate_downloaded_filename(raw_header_name: str, remote_path: str) -> str:
+    """Strictly validate a server-supplied download filename as a single safe basename."""
+    decoded = urllib.parse.unquote(raw_header_name).strip() if raw_header_name else ""
+    name = decoded or Path(remote_path).name
+    if (
+        not name
+        or len(name) > 255
+        or name in {".", ".."}
+        or any(ch in name for ch in ("/", "\\", ":", "\x00"))
+        or any(ord(c) < 32 for c in name)
+        or Path(name).name != name
+    ):
+        raise ValueError(f"Refused unsafe downloaded filename from worker: {name!r}")
+    return name
+
+
+def _is_retryable_chunk_error(exc: Exception) -> bool:
+    if isinstance(exc, WorkerSessionStoppedError):
+        return False
+    msg = str(exc)
+    if any(code in msg for code in ("HTTP 401", "HTTP 403", "HTTP 404", "HTTP 409", "HTTP 413", "HTTP 507")):
+        return False
+    return any(
+        tok in msg
+        for tok in (
+            "HTTP 429",
+            "HTTP 500",
+            "HTTP 502",
+            "HTTP 503",
+            "HTTP 504",
+            "HTTP 524",
+            "HTTP 530",
+            "SHA-256 mismatch",
+            "Lỗi kết nối",
+            "timed out",
+            "tunnel",
+        )
+    )
+
+
 def summarize_http_error(slot: str, status_code: int, raw_body: str) -> str:
     """Turn noisy Cloudflare HTML error pages (530/502/504) into a concise single-line message."""
-    body = (raw_body or "").strip()
+    body = _redact_proxy_url((raw_body or "").strip())
     low = body.lower()
     is_html = "<!doctype html" in low or "<html" in low
 
@@ -127,6 +213,9 @@ class WorkerClient:
         )
 
     def _refresh_endpoint(self, sess: ActiveSession) -> ActiveSession | None:
+        if getattr(sess, "attached", False):
+            return None
+
         api = get_kaggle_api(self.settings)
         rstate = fetch_remote_state(api, self.settings, slot=self.slot)
         if rstate and rstate.get("session_id") == sess.session_id and rstate.get("status") == "stopped":
@@ -170,6 +259,7 @@ class WorkerClient:
         "/fs/du",
         "/fs/inspect",
         "/fs/find",
+        "/fs/download_range",
         "/jobs/logs",
         "/jobs/logs_chunk",
     }
@@ -197,7 +287,7 @@ class WorkerClient:
         req_timeout = httpx.Timeout(
             connect=5.0,
             read=float(timeout),
-            write=min(60.0, float(timeout)),
+            write=min(90.0, float(timeout)),
             pool=5.0,
         )
         can_retry_after_send = method.upper() == "GET" or path in self._SAFE_READONLY_POSTS
@@ -237,7 +327,13 @@ class WorkerClient:
                     if refreshed:
                         sess = refreshed
                         continue
-                raise RuntimeError(f"Lỗi kết nối tới Kaggle worker [slot={self.slot}] ({url}): {exc}") from exc
+                safe_url = _redact_proxy_url(url)
+                raw_exc = str(exc)
+                safe_exc = _redact_proxy_url(raw_exc)
+                err_msg = f"Lỗi kết nối tới Kaggle worker [slot={self.slot}] ({safe_url}): {safe_exc}"
+                if safe_url != url or safe_exc != raw_exc:
+                    raise RuntimeError(err_msg) from None
+                raise RuntimeError(err_msg) from exc
             except (httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
                 _evict_pooled_client(base)
                 if attempt == 0 and can_retry_after_send:
@@ -245,7 +341,13 @@ class WorkerClient:
                     if refreshed:
                         sess = refreshed
                         continue
-                raise RuntimeError(f"Lỗi kết nối tới Kaggle worker [slot={self.slot}] ({url}): {exc}") from exc
+                safe_url = _redact_proxy_url(url)
+                raw_exc = str(exc)
+                safe_exc = _redact_proxy_url(raw_exc)
+                err_msg = f"Lỗi kết nối tới Kaggle worker [slot={self.slot}] ({safe_url}): {safe_exc}"
+                if safe_url != url or safe_exc != raw_exc:
+                    raise RuntimeError(err_msg) from None
+                raise RuntimeError(err_msg) from exc
 
         raise RuntimeError("Request failed after endpoint refresh.")
 
@@ -346,9 +448,13 @@ class WorkerClient:
             timeout=20.0,
         ).json()
 
-    def fs_push(self, local_path: str, remote_path: str = "/kaggle/working") -> dict[str, Any]:
-        src = Path(local_path)
-        tar_bytes = pack_tar_gz(src)
+    def _legacy_fs_push_bytes(
+        self,
+        tar_bytes: bytes,
+        remote_path: str,
+        *,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Any]:
         resp = self._request(
             "POST",
             "/fs/upload",
@@ -359,29 +465,417 @@ class WorkerClient:
             },
             timeout=300.0,
         )
+        if progress_cb is not None:
+            progress_cb(len(tar_bytes), len(tar_bytes))
         res = resp.json()
         res["slot"] = self.slot
         res["uploaded_kb"] = round(len(tar_bytes) / 1024, 1)
+        res.setdefault("chunked", False)
         return res
 
-    def fs_pull(self, remote_path: str, local_path: str) -> dict[str, Any]:
-        dest = Path(local_path)
+    def _upload_file_chunked(
+        self,
+        file_path: Path,
+        *,
+        mode: str,
+        filename: str,
+        remote_path: str,
+        chunk_sz: int,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Any]:
+        total_bytes = file_path.stat().st_size
+        total_chunks = max(1, (total_bytes + chunk_sz - 1) // chunk_sz)
+        upload_id = uuid.uuid4().hex
+        base_headers: dict[str, str] = {
+            "Content-Type": "application/octet-stream",
+            "X-Upload-Id": upload_id,
+            "X-Total-Chunks": str(total_chunks),
+            "X-Remote-Path": remote_path,
+            "X-Upload-Mode": mode,
+            "X-Total-Size": str(total_bytes),
+        }
+        if mode == "file":
+            if filename.isascii():
+                base_headers["X-Upload-Filename"] = filename
+            else:
+                base_headers["X-Upload-Filename-B64"] = base64.b64encode(
+                    filename.encode("utf-8")
+                ).decode("ascii")
+
+        bytes_sent = 0
+        last_res: dict[str, Any] = {}
+        with open(file_path, "rb") as rf:
+            for chunk_idx in range(total_chunks):
+                chunk_data = rf.read(chunk_sz) if total_bytes > 0 else b""
+                chunk_sha = hashlib.sha256(chunk_data).hexdigest()
+                hdrs = {
+                    **base_headers,
+                    "X-Chunk-Index": str(chunk_idx),
+                    "X-Chunk-Sha256": chunk_sha,
+                }
+                for attempt in range(CHUNK_MAX_RETRIES):
+                    try:
+                        resp = self._request(
+                            "POST",
+                            "/fs/upload_chunk",
+                            content=chunk_data,
+                            extra_headers=hdrs,
+                            timeout=90.0,
+                        )
+                        last_res = resp.json()
+                        break
+                    except RuntimeError as exc:
+                        if chunk_idx == 0 and "HTTP 404" in str(exc):
+                            raise _LegacyTransferFallback() from None
+                        if attempt + 1 < CHUNK_MAX_RETRIES and _is_retryable_chunk_error(exc):
+                            time.sleep(min(2.0, 0.35 * (attempt + 1)))
+                            continue
+                        raise
+                bytes_sent += len(chunk_data)
+                if progress_cb is not None:
+                    progress_cb(bytes_sent, total_bytes)
+
+        last_res["slot"] = self.slot
+        last_res["uploaded_kb"] = round(total_bytes / 1024, 1)
+        last_res["chunked"] = True
+        return last_res
+
+    def fs_push(
+        self,
+        local_path: str,
+        remote_path: str = "/kaggle/working",
+        *,
+        progress_cb: Callable[[int, int], None] | None = None,
+        chunk_size: int = CHUNK_TRANSFER_BYTES,
+    ) -> dict[str, Any]:
+        chunk_sz = max(1024, int(chunk_size))
+        src = Path(local_path).expanduser().resolve()
+        if not src.exists():
+            raise FileNotFoundError(f"Local path does not exist: {src}")
+        if src.is_file() and is_secret_file(src):
+            raise PermissionError(
+                f"Refused to pack credential file '{src.name}' by default to prevent secret leakage."
+            )
+
+        if src.is_file() and src.stat().st_size > chunk_sz:
+            try:
+                return self._upload_file_chunked(
+                    src,
+                    mode="file",
+                    filename=src.name,
+                    remote_path=remote_path,
+                    chunk_sz=chunk_sz,
+                    progress_cb=progress_cb,
+                )
+            except _LegacyTransferFallback:
+                return self._legacy_fs_push_bytes(
+                    pack_tar_gz(src),
+                    remote_path,
+                    progress_cb=progress_cb,
+                )
+
+        if src.is_dir() and estimate_local_sync_bytes(src, stop_above=chunk_sz) > chunk_sz:
+            fd, tmp_name = tempfile.mkstemp(prefix="kgsh_push_", suffix=".tar.gz")
+            os.close(fd)
+            tmp_tar = Path(tmp_name)
+            try:
+                tar_size = pack_tar_gz_to_file(src, tmp_tar, compresslevel=1)
+                if tar_size > chunk_sz:
+                    try:
+                        return self._upload_file_chunked(
+                            tmp_tar,
+                            mode="tar",
+                            filename="",
+                            remote_path=remote_path,
+                            chunk_sz=chunk_sz,
+                            progress_cb=progress_cb,
+                        )
+                    except _LegacyTransferFallback:
+                        return self._legacy_fs_push_bytes(
+                            tmp_tar.read_bytes(),
+                            remote_path,
+                            progress_cb=progress_cb,
+                        )
+                return self._legacy_fs_push_bytes(
+                    tmp_tar.read_bytes(),
+                    remote_path,
+                    progress_cb=progress_cb,
+                )
+            finally:
+                tmp_tar.unlink(missing_ok=True)
+
+        tar_bytes = pack_tar_gz(src)
+        if len(tar_bytes) > chunk_sz:
+            fd, tmp_name = tempfile.mkstemp(prefix="kgsh_push_", suffix=".tar.gz")
+            os.close(fd)
+            tmp_tar = Path(tmp_name)
+            try:
+                tmp_tar.write_bytes(tar_bytes)
+                try:
+                    return self._upload_file_chunked(
+                        tmp_tar,
+                        mode="tar",
+                        filename="",
+                        remote_path=remote_path,
+                        chunk_sz=chunk_sz,
+                        progress_cb=progress_cb,
+                    )
+                except _LegacyTransferFallback:
+                    return self._legacy_fs_push_bytes(
+                        tar_bytes,
+                        remote_path,
+                        progress_cb=progress_cb,
+                    )
+            finally:
+                tmp_tar.unlink(missing_ok=True)
+
+        return self._legacy_fs_push_bytes(
+            tar_bytes,
+            remote_path,
+            progress_cb=progress_cb,
+        )
+
+    def _legacy_fs_pull(
+        self,
+        remote_path: str,
+        dest: Path,
+        *,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Any]:
         resp = self._request(
             "POST",
             "/fs/download",
             json_body={"remote_path": remote_path},
             timeout=300.0,
         )
+        if progress_cb is not None:
+            progress_cb(len(resp.content), len(resp.content))
         extracted = unpack_tar_gz(resp.content, dest)
         return {
             "ok": True,
             "slot": self.slot,
             "remote_path": remote_path,
-            "local_dest": str(dest.expanduser().resolve()),
+            "local_dest": str(dest),
             "downloaded_kb": round(len(resp.content) / 1024, 1),
             "extracted_count": len(extracted),
             "sample_files": extracted[:20],
+            "chunked": False,
         }
+
+    def fs_pull(
+        self,
+        remote_path: str,
+        local_path: str,
+        *,
+        progress_cb: Callable[[int, int], None] | None = None,
+        chunk_size: int = CHUNK_TRANSFER_BYTES,
+    ) -> dict[str, Any]:
+        chunk_sz = max(1024, min(24 * 1024 * 1024, int(chunk_size)))
+        dest = Path(local_path).expanduser().resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+
+        offset = 0
+        download_id = ""
+        expected_total: int | None = None
+        mode = ""
+        filename = ""
+        part_path: Path | None = None
+        wf = None
+
+        try:
+            while True:
+                chunk_bytes: bytes | None = None
+                resp_headers: httpx.Headers | None = None
+                for attempt in range(CHUNK_MAX_RETRIES):
+                    try:
+                        resp = self._request(
+                            "POST",
+                            "/fs/download_range",
+                            json_body={
+                                "remote_path": remote_path,
+                                "offset": offset,
+                                "length": chunk_sz,
+                                "download_id": download_id,
+                            },
+                            extra_headers={"Accept-Encoding": "identity"},
+                            timeout=90.0,
+                        )
+                        raw_data = resp.content
+                        expected_sha = (resp.headers.get("X-Chunk-Sha256") or "").strip().lower()
+                        actual_sha = hashlib.sha256(raw_data).hexdigest()
+                        if not expected_sha or not hmac.compare_digest(actual_sha, expected_sha):
+                            raise RuntimeError(
+                                f"Download chunk SHA-256 mismatch at offset {offset}."
+                            )
+                        chunk_bytes = raw_data
+                        resp_headers = resp.headers
+                        break
+                    except RuntimeError as exc:
+                        msg_low = str(exc).lower()
+                        if (
+                            offset == 0
+                            and "http 404" in msg_low
+                            and "remote path not found" not in msg_low
+                            and "unknown or expired download_id" not in msg_low
+                        ):
+                            raise _LegacyTransferFallback() from None
+                        if attempt + 1 < CHUNK_MAX_RETRIES and _is_retryable_chunk_error(exc):
+                            time.sleep(min(2.0, 0.35 * (attempt + 1)))
+                            continue
+                        raise
+
+                assert chunk_bytes is not None and resp_headers is not None
+                chunk_total = int(resp_headers.get("X-Total-Size", str(len(chunk_bytes))))
+                if chunk_total < 0:
+                    raise RuntimeError(f"Invalid negative X-Total-Size from worker: {chunk_total}")
+                if expected_total is None:
+                    expected_total = chunk_total
+                    mode = (resp_headers.get("X-Mode") or "file").strip().lower()
+                    download_id = (resp_headers.get("X-Download-Id") or "").strip()
+                    if mode == "file":
+                        filename = _validate_downloaded_filename(
+                            resp_headers.get("X-Filename") or "",
+                            remote_path,
+                        )
+                        _ensure_no_symlink_escape(dest, filename)
+                    part_path = dest / f".kgsh_dl_{uuid.uuid4().hex[:12]}.part"
+                    wf = open(part_path, "wb")
+                elif chunk_total != expected_total:
+                    raise RuntimeError(
+                        f"Remote file size changed mid-download ({expected_total} -> {chunk_total})."
+                    )
+
+                assert wf is not None
+                if chunk_bytes:
+                    wf.write(chunk_bytes)
+                offset += len(chunk_bytes)
+                if progress_cb is not None:
+                    progress_cb(offset, expected_total)
+
+                eof = (resp_headers.get("X-EOF") or "").strip().lower() == "true"
+                if eof:
+                    break
+                if not chunk_bytes:
+                    if offset >= expected_total:
+                        break
+                    raise RuntimeError("Worker returned empty non-EOF download range.")
+
+            assert wf is not None and part_path is not None and expected_total is not None
+            wf.flush()
+            wf.close()
+            wf = None
+
+            if mode == "file":
+                actual_size = part_path.stat().st_size
+                if actual_size != expected_total:
+                    raise RuntimeError(
+                        f"Downloaded file size mismatch: expected {expected_total}, got {actual_size}."
+                    )
+                target = _ensure_no_symlink_escape(dest, filename)
+                os.replace(part_path, target)
+                part_path = None
+                return {
+                    "ok": True,
+                    "slot": self.slot,
+                    "remote_path": remote_path,
+                    "local_dest": str(dest),
+                    "downloaded_kb": round(expected_total / 1024, 1),
+                    "extracted_count": 1,
+                    "sample_files": [filename],
+                    "chunked": True,
+                }
+
+            extracted = unpack_tar_gz_file(part_path, dest)
+            if download_id:
+                try:
+                    self._request(
+                        "POST",
+                        "/fs/download_range",
+                        json_body={"download_id": download_id, "release": True},
+                        timeout=10.0,
+                    )
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "slot": self.slot,
+                "remote_path": remote_path,
+                "local_dest": str(dest),
+                "downloaded_kb": round(expected_total / 1024, 1),
+                "extracted_count": len(extracted),
+                "sample_files": extracted[:20],
+                "chunked": True,
+            }
+        except _LegacyTransferFallback:
+            return self._legacy_fs_pull(remote_path, dest, progress_cb=progress_cb)
+        finally:
+            if wf is not None:
+                try:
+                    wf.close()
+                except Exception:
+                    pass
+            if part_path is not None:
+                part_path.unlink(missing_ok=True)
+
+    def secrets_set(self, secrets_map: dict[str, str]) -> dict[str, Any]:
+        """Inject one or more secrets into the remote worker RAM-only vault (never logs values)."""
+        if not isinstance(secrets_map, dict) or not secrets_map:
+            raise ValueError("secrets_map must be a non-empty dict of {name: value}.")
+        payload_secrets: dict[str, str] = {}
+        for k, v in secrets_map.items():
+            if not isinstance(k, str) or not k:
+                raise ValueError("Secret key must be a non-empty string.")
+            if not isinstance(v, str):
+                raise ValueError(f"Secret value for '{k}' must be a string.")
+            payload_secrets[k] = v
+
+        secret_vals = list(payload_secrets.values())
+        try:
+            return self._request(
+                "POST",
+                "/secrets/set",
+                json_body={"secrets": payload_secrets},
+                timeout=20.0,
+            ).json()
+        except Exception as exc:
+            raw_msg = str(exc)
+            if "HTTP 404" in raw_msg:
+                raise RuntimeError(
+                    "Worker does not support Secrets Vault (/secrets/set HTTP 404). "
+                    "Restart worker with kgsh v1.1.0+."
+                ) from None
+            safe_msg = _scrub_secret_values(raw_msg, secret_vals)
+            raise RuntimeError(safe_msg) from None
+
+    def secrets_list(self) -> dict[str, Any]:
+        """List sorted secret key names stored in the remote worker RAM vault (never values)."""
+        try:
+            return self._request("GET", "/secrets/list", timeout=15.0).json()
+        except RuntimeError as exc:
+            if "HTTP 404" in str(exc):
+                raise RuntimeError(
+                    "Worker does not support Secrets Vault (/secrets/list HTTP 404). "
+                    "Restart worker with kgsh v1.1.0+."
+                ) from None
+            raise
+
+    def secrets_clear(self, names: list[str] | None = None) -> dict[str, Any]:
+        """Clear selected secret keys (or all secrets if names is None) from the remote worker RAM vault."""
+        body: dict[str, Any] = {} if names is None else {"names": list(names)}
+        try:
+            return self._request(
+                "POST",
+                "/secrets/clear",
+                json_body=body,
+                timeout=15.0,
+            ).json()
+        except RuntimeError as exc:
+            if "HTTP 404" in str(exc):
+                raise RuntimeError(
+                    "Worker does not support Secrets Vault (/secrets/clear HTTP 404). "
+                    "Restart worker with kgsh v1.1.0+."
+                ) from None
+            raise
 
     def fs_list(self, remote_path: str = "/kaggle/working") -> list[dict[str, Any]]:
         """List directory entries on the remote worker for the TUI File Explorer."""
