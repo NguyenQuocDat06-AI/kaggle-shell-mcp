@@ -8,7 +8,7 @@ All notable changes to **`kaggle-shell-mcp`** (`kgsh`) will be documented in thi
 - **Zero-to-One Onboarding, 8-Layer Diagnostics & Safe MCP Setup (`onboarding.py`, `server.py`)**:
   - Added `kgsh init` (interactive & `--non-interactive` credential setup with live Kaggle token validation, automatic `KGAT_...` username resolution, and atomic `0600` `.env` writes).
   - Added `kgsh doctor [--comp <slug>] [--no-net] [--json]` executing 8 zero-GPU-cost checks (Python/SDK versions, credentials & live auth, Kaggle API/phone verification & weekly GPU/TPU quota, optional competition rules check, `trycloudflare.com` reachability, GitHub Releases reachability, prebuilt `kgsh-tui` availability, and orphan running GPU kernel detection).
-  - Added `kgsh setup <claude|cursor|windsurf|codex|antigravity> [--dry-run] [--config <path>]` to safely merge the `kgsh` MCP server block into JSON or TOML configs with timestamped backups and zero secret leaks.
+  - Added `kgsh setup <claude|cursor|windsurf|codex|antigravity> [--dry-run] [--config <path>]` to safely merge the `kgsh` MCP server block into JSON or TOML configs with atomic `0600` `.bak` backups and zero secret leaks.
 - **MCP 2026 `ToolAnnotations` & Live `kaggle_up` Progress (`server.py`, `launcher.py`)**:
   - Annotated all **14 MCP tools** with MCP 2026 `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) compatible with both `mcp` v1 and v2.
   - Upgraded `kaggle_up` to `async` with live `ctx.report_progress(...)` stage updates across kernel push, container boot, tunnel handshake, and readiness polling.
@@ -25,10 +25,10 @@ All notable changes to **`kaggle-shell-mcp`** (`kgsh`) will be documented in thi
   - Implemented full chunked upload/download parity in `tui/src/worker.rs` (pure-Rust FIPS 180-4 SHA-256, `X-Upload-Filename-B64`, streaming `20 GiB` tar cap) with a live `MB / total (%)` transfer progress HUD and instant `Esc` cancellation (`CancelToken` + `.part` cleanup).
 
 ### Security
-- **SSRF IP-Pinned Attach & Token Redaction (`attach.py`, `worker_template.py`, `worker.rs`)**:
-  - Rejects loopback, private, link-local, CGNAT (`100.64.0.0/10`), multicast, reserved, metadata hostnames, and IPv6 transition addresses (IPv4-mapped, 6to4, Teredo, NAT64) before pinning the resolved IP on both HTTPS (`httpcore`/`httpx`) and TLS WebSocket (`SNI`) connections, and scrubs `/k/<id>/<token>` proxy paths across logs, status outputs, and errors.
+- **SSRF IP-Pinned Attach & Local Proxy Token Redaction (`attach.py`, `client.py`, `worker.rs`)**:
+  - Rejects loopback, private, link-local, CGNAT (`100.64.0.0/10`), multicast, reserved, metadata hostnames, and IPv6 transition addresses (IPv4-mapped, 6to4, Teredo, NAT64) before pinning the resolved IP on both HTTPS (`httpcore`/`httpx`) and TLS WebSocket (`SNI`) connections; local clients (`attach.py`, `client.py`, `tui/src/worker.rs`) scrub `/k/<id>/<token>` proxy paths across status outputs, diagnostics, and errors.
 - **Vault Injection & Atomic Config Hardening (`worker_template.py`, `onboarding.py`)**:
-  - Blocks dangerous env override keys (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONBREAKPOINT`, `BASH_ENV`, `ENV`, `PATH`, etc.) with HTTP `403` on `/secrets/set`, scrubs proxy tokens & `KGAT_*` secrets before formatting diagnostics, and uses POSIX `O_EXCL` + nonce + short-write-safe atomic writes (`0600`) in `onboarding.py`.
+  - Blocks dangerous env override keys (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONBREAKPOINT`, `BASH_ENV`, `ENV`, `PATH`, etc.) with HTTP `403` on `/secrets/set`, redacts active vault secrets longest-first across worker PTY/job/event outputs, scrubs `KGAT_*` & secret env values before formatting onboarding diagnostics, and uses POSIX `O_EXCL` + nonce + short-write-safe atomic writes (`0600`) with atomic `0600` `.bak` backups in `onboarding.py`.
 
 ## [1.0.1] - 2026-11-28
 
