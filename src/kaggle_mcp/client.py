@@ -45,7 +45,7 @@ from .sync import (
 )
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_PROXY_PATH_TOKEN_RE = re.compile(r"(/k/\d+/)([^/?#\s\"']+)")
+_PROXY_PATH_TOKEN_RE = re.compile(r"(/k/[^/?#\s\"']+/)([^/?#\s\"']+)")
 _PROXY_QUERY_TOKEN_RE = re.compile(r"([?&]token=)([^&\s\"']+)", re.IGNORECASE)
 
 CHUNK_TRANSFER_BYTES = 16 * 1024 * 1024  # 16 MiB chunks (breaks Cloudflare 100MB/100s limits)

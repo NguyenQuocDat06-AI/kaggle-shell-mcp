@@ -768,6 +768,7 @@ def test_secrets_vault_http_lifecycle_ram_only_and_validation(
             "LD_AUDIT",
             "PYTHONPATH",
             "PYTHONSTARTUP",
+            "PYTHONBREAKPOINT",
             "HOME",
             "BASH_ENV",
             "BASH_FUNC_evil",
@@ -936,6 +937,12 @@ def test_client_secrets_and_proxy_url_error_scrubbing(
     assert (
         _redact_proxy_url(f"{proxy_url}/status?token=QUERY_SECRET_123")
         == "https://kkb-production.jupyter-proxy.kaggle.net/k/987654321/***/proxy/8765/status?token=***"
+    )
+    # Non-numeric / alphanumeric UUID proxy kernel IDs must also be redacted
+    alnum_proxy = "https://kkb-production.jupyter-proxy.kaggle.net/k/nb-uuid-9a7f/ALNUM_SECRET_TOK/proxy/8765/status"
+    assert (
+        _redact_proxy_url(alnum_proxy)
+        == "https://kkb-production.jupyter-proxy.kaggle.net/k/nb-uuid-9a7f/***/proxy/8765/status"
     )
 
     sess = ActiveSession(
@@ -1154,4 +1161,118 @@ def test_chunked_push_blocks_secret_file_pull_size_change_and_fifo_skip(
         assert all("pipe_fifo" not in name for name in extracted)
     finally:
         harness.close()
+
+
+def test_pty_vault_sync_chunked_lines_max_canon_short_write_and_marker_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ns = load_worker_symbols(
+        "clean_tqdm",
+        "SecretsVault",
+        "PtySession",
+        extra_globals={
+            "WORKING_DIR": tmp_path,
+            "uuid": uuid,
+            "select": SimpleNamespace(select=lambda r, w, x, t=0: (r, w, [])),
+        },
+    )
+    PtySession = ns["PtySession"]
+    vault = ns["SecretsVault"]()
+
+    # 1. >4 KB secret with quotes, backslashes, newlines, tabs, control bytes, and Vietnamese UTF-8
+    big_val = ("token'with\\slash\nline\t日本語_tiếng_Việt_\x07_" * 250)  # > 10 KB UTF-8
+    assert len(big_val.encode("utf-8")) > 10000
+    vault.set_many({"BIG_SECRET": big_val, "EMPTY_SECRET": ""})
+
+    lines = PtySession._build_vault_sync_lines(
+        removed_keys=["OLD_KEY"],
+        secrets_snap=vault.snapshot(),
+        max_line_bytes=2048,
+    )
+    assert "set +o history" in lines[0] and "unset HISTFILE" in lines[0]
+    assert "unset OLD_KEY" in lines
+    assert "export EMPTY_SECRET=''" in lines
+    for ln in lines:
+        assert "\n" not in ln
+        assert len(ln.encode("utf-8")) <= 2048
+
+    big_lines = [ln for ln in lines if ln.startswith(("export BIG_SECRET=$'", "BIG_SECRET+=$'"))]
+    assert len(big_lines) >= 6
+    assert big_lines[0].startswith("export BIG_SECRET=$'")
+    assert all(ln.startswith("BIG_SECRET+=$'") for ln in big_lines[1:])
+
+    # Verify ANSI-C unescaping of concatenated chunks reconstructs exact original >10 KB value
+    def _unescape_dollar_ansi(lit: str) -> str:
+        assert lit.startswith("$'") and lit.endswith("'")
+        inner = lit[2:-1]
+        out: list[str] = []
+        i = 0
+        while i < len(inner):
+            if inner[i] == "\\":
+                nxt = inner[i + 1]
+                if nxt == "n":
+                    out.append("\n")
+                    i += 2
+                elif nxt == "r":
+                    out.append("\r")
+                    i += 2
+                elif nxt == "t":
+                    out.append("\t")
+                    i += 2
+                elif nxt in {"\\", "'"}:
+                    out.append(nxt)
+                    i += 2
+                elif nxt == "x":
+                    out.append(chr(int(inner[i + 2 : i + 4], 16)))
+                    i += 4
+                else:
+                    raise AssertionError(f"Unexpected escape \\{nxt}")
+            else:
+                out.append(inner[i])
+                i += 1
+        return "".join(out)
+
+    reconstructed = "".join(_unescape_dollar_ansi(ln.split("=", 1)[1]) for ln in big_lines)
+    assert reconstructed == big_val
+
+    # 2. _write_all handles BlockingIOError + 7-byte short writes without losing bytes
+    written_buf = bytearray()
+    write_calls = {"n": 0}
+
+    def _short_write(_fd: int, chunk: memoryview | bytes) -> int:
+        write_calls["n"] += 1
+        if write_calls["n"] % 3 == 0:
+            raise BlockingIOError("EAGAIN")
+        piece = bytes(chunk)[:7]
+        written_buf.extend(piece)
+        return len(piece)
+
+    fake_pty = PtySession.__new__(PtySession)
+    fake_pty.master_fd = 99
+    fake_pty.proc = SimpleNamespace(poll=lambda: None)
+    fake_pty._vault_version = 0
+    fake_pty._vault_keys = {"OLD_KEY"}
+    ns["select"] = SimpleNamespace(select=lambda r, w, x, t=0: ([], w, []))
+    monkeypatch.setattr(os, "write", _short_write)
+    assert fake_pty._write_all(b"0123456789abcdefghijklmnopqrstuvwxyz", timeout_sec=2.0) is True
+    assert bytes(written_buf) == b"0123456789abcdefghijklmnopqrstuvwxyz"
+
+    # 3. _sync_vault_env MUST NOT advance _vault_version when marker is missing (EOF/timeout)
+    sent_lines: list[bytes] = []
+    monkeypatch.setattr(os, "write", lambda _fd, b: (sent_lines.append(bytes(b)), len(b))[1])
+    monkeypatch.setattr(os, "read", lambda _fd, _n: b"")  # EOF before marker
+    ns["select"] = SimpleNamespace(select=lambda r, w, x, t=0: (r, w, []))
+    fake_pty._sync_vault_env(vault)
+    assert fake_pty._vault_version == 0
+    assert fake_pty._vault_keys == {"OLD_KEY"}
+
+    # 4. _sync_vault_env advances _vault_version and _vault_keys once marker IS observed
+    fixed_uid = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    ns["uuid"] = SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=fixed_uid))
+    read_queue = [f"\n__MCP_ENV_{fixed_uid}__\n".encode(), b""]
+    monkeypatch.setattr(os, "read", lambda _fd, _n: read_queue.pop(0) if read_queue else b"")
+    fake_pty._sync_vault_env(vault)
+    assert fake_pty._vault_version == vault.version_and_snapshot()[0]
+    assert fake_pty._vault_keys == {"BIG_SECRET", "EMPTY_SECRET"}
+
 

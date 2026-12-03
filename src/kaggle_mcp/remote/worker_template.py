@@ -267,6 +267,7 @@ class SecretsVault:
             "PYTHONINSPECT",
             "PYTHONUSERBASE",
             "PYTHONCOERCECLOCALE",
+            "PYTHONBREAKPOINT",
             "TMPDIR",
             "TEMP",
             "TMP",
@@ -456,8 +457,8 @@ class PtySession:
         fcntl.fcntl(master_fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
         self.master_fd = master_fd
 
-        # Disable input echo so sent commands do not duplicate in output
-        os.write(self.master_fd, b"stty -echo\n")
+        # Disable input echo and bash history so sent commands/secrets never echo or accumulate in history
+        os.write(self.master_fd, b"stty -echo; set +o history; unset HISTFILE\n")
         time.sleep(0.15)
         self._drain_nonblocking()
 
@@ -482,68 +483,156 @@ class PtySession:
             self._spawn()
 
     @staticmethod
-    def _bash_dollar_quote(val: str) -> str:
+    def _escape_bash_dollar_char(ch: str) -> str:
+        o = ord(ch)
+        if ch == "\\":
+            return "\\\\"
+        if ch == "'":
+            return "\\'"
+        if ch == "\n":
+            return "\\n"
+        if ch == "\r":
+            return "\\r"
+        if ch == "\t":
+            return "\\t"
+        if o < 0x20 or o == 0x7F:
+            return f"\\x{o:02x}"
+        return ch
+
+    @classmethod
+    def _bash_dollar_quote(cls, val: str) -> str:
         """Encode any string as a single-line ANSI-C bash $'...' literal safe against injection/newlines."""
-        out: list[str] = ["$'"]
-        for ch in val:
-            o = ord(ch)
-            if ch == "\\":
-                out.append("\\\\")
-            elif ch == "'":
-                out.append("\\'")
-            elif ch == "\n":
-                out.append("\\n")
-            elif ch == "\r":
-                out.append("\\r")
-            elif ch == "\t":
-                out.append("\\t")
-            elif o < 0x20 or o == 0x7F:
-                out.append(f"\\x{o:02x}")
-            else:
-                out.append(ch)
-        out.append("'")
-        return "".join(out)
+        return "$'" + "".join(cls._escape_bash_dollar_char(ch) for ch in val) + "'"
+
+    @classmethod
+    def _build_vault_sync_lines(
+        cls,
+        removed_keys: list[str],
+        secrets_snap: dict[str, str],
+        *,
+        max_line_bytes: int = 2048,
+    ) -> list[str]:
+        """Build newline-separated bash export/unset commands strictly bounded below Linux MAX_CANON (4096B)."""
+        cap = max(256, min(3072, int(max_line_bytes)))
+        lines: list[str] = ["stty -echo; set +o history; unset HISTFILE"]
+        for removed in sorted(removed_keys):
+            lines.append(f"unset {removed}")
+        for k, v in sorted(secrets_snap.items()):
+            if v == "":
+                lines.append(f"export {k}=''")
+                continue
+            first_prefix = f"export {k}=$'"
+            cont_prefix = f"{k}+=$'"
+            suffix = "'"
+            cur_prefix = first_prefix
+            cur_parts: list[str] = []
+            cur_bytes = len(cur_prefix.encode("utf-8")) + len(suffix)
+            for ch in v:
+                esc = cls._escape_bash_dollar_char(ch)
+                esc_len = len(esc.encode("utf-8"))
+                if cur_parts and cur_bytes + esc_len > cap:
+                    lines.append(cur_prefix + "".join(cur_parts) + suffix)
+                    cur_prefix = cont_prefix
+                    cur_parts = [esc]
+                    cur_bytes = len(cur_prefix.encode("utf-8")) + len(suffix) + esc_len
+                else:
+                    cur_parts.append(esc)
+                    cur_bytes += esc_len
+            if cur_parts or cur_prefix == first_prefix:
+                lines.append(cur_prefix + "".join(cur_parts) + suffix)
+        return lines
+
+    def _write_all(
+        self,
+        data: bytes,
+        timeout_sec: float = 5.0,
+        read_sink: bytearray | None = None,
+    ) -> bool:
+        """Write all bytes to non-blocking PTY master_fd using select, draining reads to avoid deadlock."""
+        view = memoryview(data)
+        sent = 0
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        while sent < len(view):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            r, w, _ = select.select([self.master_fd], [self.master_fd], [], min(0.1, rem))
+            if r:
+                try:
+                    got = os.read(self.master_fd, 65536)
+                    if got and read_sink is not None:
+                        read_sink.extend(got)
+                        if len(read_sink) > 8192:
+                            del read_sink[:-8192]
+                except OSError:
+                    pass
+            if not w:
+                if self.proc and self.proc.poll() is not None:
+                    return False
+                continue
+            try:
+                n = os.write(self.master_fd, view[sent:])
+                if n <= 0:
+                    return False
+                sent += n
+            except BlockingIOError:
+                continue
+            except OSError:
+                return False
+        return True
 
     def _sync_vault_env(self, vault: SecretsVault) -> None:
         """Silently apply vault export/unset delta to live PTY before starting user command."""
         ver, snap = vault.version_and_snapshot()
         if ver == self._vault_version:
             return
-        stmts: list[str] = ["stty -echo"]
-        for removed in sorted(self._vault_keys - set(snap.keys())):
-            stmts.append(f"unset {removed}")
-        for k, v in sorted(snap.items()):
-            stmts.append(f"export {k}={self._bash_dollar_quote(v)}")
-        if len(stmts) > 1:
-            uid = uuid.uuid4().hex
-            half = len(uid) // 2
-            marker = f"__MCP_ENV_{uid}__"
-            line = (
-                f"{'; '.join(stmts)}; "
-                f"printf '\\n__MCP_ENV_%s__\\n' '{uid[:half]}''{uid[half:]}'\n"
-            )
-            os.write(self.master_fd, line.encode("utf-8", errors="replace"))
-            buf = ""
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                rem = max(0.01, deadline - time.monotonic())
-                r, _, _ = select.select([self.master_fd], [], [], min(0.1, rem))
-                if not r:
-                    if self.proc and self.proc.poll() is not None:
-                        break
-                    continue
-                try:
-                    chunk = os.read(self.master_fd, 65536)
-                    if not chunk:
-                        break
-                    buf = (buf + chunk.decode("utf-8", errors="replace"))[-4096:]
-                    if marker in buf:
-                        break
-                except OSError:
+        removed_keys = sorted(self._vault_keys - set(snap.keys()))
+        if not removed_keys and not snap:
+            self._vault_version = ver
+            self._vault_keys = set()
+            return
+        sync_lines = self._build_vault_sync_lines(removed_keys, snap)
+        uid = uuid.uuid4().hex
+        half = len(uid) // 2
+        marker = f"__MCP_ENV_{uid}__"
+        sync_lines.append(f"printf '\\n__MCP_ENV_%s__\\n' '{uid[:half]}''{uid[half:]}'")
+
+        pre_buf = bytearray()
+        for ln in sync_lines:
+            if not self._write_all(
+                (ln + "\n").encode("utf-8", errors="replace"),
+                timeout_sec=3.0,
+                read_sink=pre_buf,
+            ):
+                self._drain_nonblocking(0.0)
+                return
+
+        buf = pre_buf.decode("utf-8", errors="replace")[-4096:]
+        marker_seen = marker in buf
+        deadline = time.monotonic() + max(2.0, min(10.0, 0.05 * len(sync_lines) + 2.0))
+        while not marker_seen and time.monotonic() < deadline:
+            rem = max(0.01, deadline - time.monotonic())
+            r, _, _ = select.select([self.master_fd], [], [], min(0.1, rem))
+            if not r:
+                if self.proc and self.proc.poll() is not None:
                     break
-            self._drain_nonblocking(0.0)
-        self._vault_version = ver
-        self._vault_keys = set(snap.keys())
+                continue
+            try:
+                chunk = os.read(self.master_fd, 65536)
+                if not chunk:
+                    break
+                buf = (buf + chunk.decode("utf-8", errors="replace"))[-4096:]
+                if marker in buf:
+                    marker_seen = True
+                    break
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+        self._drain_nonblocking(0.0)
+        if marker_seen:
+            self._vault_version = ver
+            self._vault_keys = set(snap.keys())
 
     def exec_command(self, command: str, timeout_sec: float = 60.0) -> dict:
         with self.lock:
