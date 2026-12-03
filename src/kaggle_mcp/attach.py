@@ -60,6 +60,8 @@ _BLOCKED_HOST_SUFFIXES = (
     ".localdomain",
 )
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
 _KAGGLE_PROXY_TOKEN_RE = re.compile(r"(/k/[^/\s?#]+/)([^/\s?#]+)")
 _QUERY_SECRET_RE = re.compile(r"([?&](?:token|access_token|auth|key)=)([^&\s#]+)", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(r"(Authorization\s*:\s*(?:Bearer|token)\s+)(\S+)", re.IGNORECASE)
@@ -101,14 +103,27 @@ def redact_proxy_url(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
 
 
 def _assert_public_ip(ip_str: str) -> None:
-    """Reject loopback, private, link-local, CGNAT, multicast, reserved, or unspecified IPs."""
+    """Reject loopback, private, link-local, CGNAT, multicast, reserved, unspecified, or IPv6-transition non-public IPs."""
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError as exc:
         raise ValueError("Attach URL resolved to an invalid IP address.") from exc
 
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            _assert_public_ip(str(ip.ipv4_mapped))
+            return
+        if ip.sixtofour is not None:
+            _assert_public_ip(str(ip.sixtofour))
+        if ip.teredo is not None:
+            teredo_server, teredo_client = ip.teredo
+            _assert_public_ip(str(teredo_server))
+            _assert_public_ip(str(teredo_client))
+        if ip in _NAT64_LOCAL_NET:
+            raise ValueError("Attach URL resolved to a non-public local NAT64 IPv6 address.")
+        if ip in _NAT64_WELL_KNOWN_NET:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            _assert_public_ip(str(embedded_v4))
 
     if (
         ip.is_private
@@ -820,14 +835,26 @@ def attach_session(
                             "accelerator": existing.accelerator,
                             "uptime_sec": ping.get("uptime_sec"),
                         }
-                elif existing.mode == "batch" or existing.status == "provisioning" or (
-                    existing.base_url
-                    and _probe_attached_ping(http_client, existing.base_url, existing.session_id) is not None
-                ):
-                    raise RuntimeError(
-                        f"Slot '{s}' already has an active session ({existing.kernel_ref or existing.session_id}). "
-                        f"Pass force=True / --force to replace it, or use another slot (e.g. slot='2')."
-                    )
+                else:
+                    existing_alive = existing.mode == "batch" or existing.status == "provisioning"
+                    if not existing_alive and existing.base_url:
+                        if existing.attached:
+                            existing_alive = (
+                                _probe_attached_ping(http_client, existing.base_url, existing.session_id)
+                                is not None
+                            )
+                        else:
+                            # Use standard launcher probe for non-attached managed workers (incl. Tailscale CGNAT)
+                            from .launcher import probe_worker_ping
+
+                            existing_alive = (
+                                probe_worker_ping(existing.base_url, existing.session_id) is not None
+                            )
+                    if existing_alive:
+                        raise RuntimeError(
+                            f"Slot '{s}' already has an active session ({existing.kernel_ref or existing.session_id}). "
+                            f"Pass force=True / --force to replace it, or use another slot (e.g. slot='2')."
+                        )
 
             session_id = secrets.token_hex(12)
             worker_token = secrets.token_hex(32)

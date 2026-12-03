@@ -469,8 +469,8 @@ def test_cli_wiring_for_attach_onboarding_and_secrets(
     assert "KGAT_secret123" not in init_out
     assert json.loads(init_out)["ok"] is True
 
-    # `doctor` works even when load_settings() raises RuntimeError (no creds yet!)
-    monkeypatch.setattr(server, "load_settings", lambda: (_ for _ in ()).throw(RuntimeError("no creds")))
+    # `doctor` MUST pass settings=None even when credentials exist so onboarding runs full perm/shadowing checks!
+    monkeypatch.setattr(server, "load_settings", lambda: sample_settings)
     server._run_cli(["doctor", "--comp", "titanic", "--no-net"])
     assert capsys.readouterr().out.strip() == "DOCTOR OK"
     server._run_cli(["doctor", "--comp", "titanic", "--no-net", "--json"])
@@ -528,15 +528,20 @@ def test_cli_wiring_for_attach_onboarding_and_secrets(
         ("clear", "1", None),
     ]
 
-    # Verify secret values are scrubbed even if WorkerClient.secrets_set raises an exception
+    # Verify secret values are scrubbed longest-first even if WorkerClient.secrets_set raises an exception
     def _failing_secrets_set(self: WorkerClient, secrets_map: dict[str, str]) -> dict[str, Any]:
-        raise RuntimeError(f"Failed pushing {secrets_map['LEAK_ME']}")
+        raise RuntimeError(f"Failed pushing {secrets_map['LONG_KEY']} and {secrets_map['SHORT_KEY']}")
 
     monkeypatch.setattr(WorkerClient, "secrets_set", _failing_secrets_set, raising=False)
     with pytest.raises(RuntimeError) as sec_err:
-        server._run_cli(["secret", "set", "LEAK_ME=ultra_secret_999"])
-    assert "ultra_secret_999" not in str(sec_err.value)
-    assert "***REDACTED***" in str(sec_err.value)
+        server._run_cli(
+            ["secret", "set", "SHORT_KEY=abc123", "LONG_KEY=prefix_abc123_suffix"]
+        )
+    err_txt = str(sec_err.value)
+    assert "abc123" not in err_txt
+    assert "prefix_" not in err_txt
+    assert "_suffix" not in err_txt
+    assert "***REDACTED***" in err_txt
 
     # Verify MCP kaggle_attach never writes raw proxy token into mcp_flow.jsonl
     t_before = time.time() - 1.0

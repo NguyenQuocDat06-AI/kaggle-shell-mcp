@@ -849,12 +849,7 @@ def _run_cli(argv: list[str]) -> None:
     elif args.cmd == "doctor":
         from .onboarding import format_doctor_report, run_doctor
 
-        try:
-            settings: Settings | None = load_settings()
-        except Exception:
-            settings = None
         report = run_doctor(
-            settings,
             check_network=not args.no_net,
             competition=args.comp,
         )
@@ -883,9 +878,12 @@ def _run_cli(argv: list[str]) -> None:
                 res = client.secrets_set(secrets_map)
             except Exception as exc:
                 safe_err = str(exc)
-                for secret_val in secrets_map.values():
-                    if secret_val:
-                        safe_err = safe_err.replace(secret_val, "***REDACTED***")
+                for secret_val in sorted(
+                    (v for v in secrets_map.values() if v),
+                    key=len,
+                    reverse=True,
+                ):
+                    safe_err = safe_err.replace(secret_val, "***REDACTED***")
                 raise RuntimeError(redact_proxy_url(safe_err)) from None
             print(_fmt(res))
         elif args.secret_cmd == "list":

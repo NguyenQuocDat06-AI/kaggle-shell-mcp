@@ -98,6 +98,15 @@ def test_validate_attach_url_blocks_ssrf_traversal_and_never_leaks_secrets(bad_u
         ["::ffff:169.254.169.254"],
         ["fc00::1"],
         ["fe80::1"],
+        ["2002:7f00:1::"],          # 6to4 -> 127.0.0.1
+        ["2002:a9fe:a9fe::"],       # 6to4 -> 169.254.169.254
+        ["2002:0a00:0001::"],       # 6to4 -> 10.0.0.1
+        ["64:ff9b::127.0.0.1"],     # NAT64 -> 127.0.0.1
+        ["64:ff9b::169.254.169.254"],  # NAT64 -> 169.254.169.254
+        ["64:ff9b::10.0.0.1"],      # NAT64 -> 10.0.0.1
+        ["64:ff9b:1::1"],           # RFC 8215 local-use NAT64
+        ["2001:0000:7f00:0001:0000:0000:f7f7:f7f7"],  # Teredo server=127.0.0.1
+        ["2001:0000:0808:0808:0000:0000:80ff:fffe"],  # Teredo client=127.0.0.1 (obfuscated)
         ["34.117.59.81", "10.0.0.1"],  # mixed public + private must still reject!
     ],
 )
@@ -482,6 +491,47 @@ def test_attach_session_e2e_lifecycle_xsrf_temp_kernel_cleanup_and_redaction(
     other_url = "https://kkb-production.jupyter-proxy.kaggle.net/k/99999/othersecret999/proxy"
     with pytest.raises(RuntimeError, match="already has an active session"):
         attach.attach_session(other_url, slot="1", force=False)
+
+
+def test_attach_session_does_not_clobber_live_tailscale_worker_when_force_false(
+    isolated_state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live Tailscale worker (100.64.x.x CGNAT) must NOT be clobbered when attach_session(force=False)."""
+    ts_sess = ActiveSession(
+        session_id="ts_live_1",
+        worker_token="ts_tok_1",
+        kernel_ref="alice/kaggle-mcp-worker",
+        ts_url="https://kaggle-mcp-worker.tail12345.ts.net",
+        slot="1",
+        mode="live",
+        accelerator="NvidiaTeslaT4",
+        status="ready",
+        attached=False,
+    )
+    save_active_session(ts_sess, slot="1")
+
+    def _dns(host: str, _port: int, **_kw: Any) -> list[tuple[Any, ...]]:
+        if host.endswith(".ts.net"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.5", 443))]
+        return _fake_public_dns(host, _port)
+
+    monkeypatch.setattr(attach.socket, "getaddrinfo", _dns)
+    monkeypatch.setattr(
+        launcher,
+        "probe_worker_ping",
+        lambda url, sid: {"ok": True, "session_id": sid}
+        if url == ts_sess.ts_url and sid == "ts_live_1"
+        else None,
+    )
+
+    with pytest.raises(RuntimeError, match="already has an active session"):
+        attach.attach_session(SAMPLE_KAGGLE_URL, slot="1", force=False)
+
+    kept = load_active_session("1")
+    assert kept is not None
+    assert kept.session_id == "ts_live_1"
+    assert kept.attached is False
 
 
 def test_attach_session_deletes_temp_kernel_on_ws_error_and_redacts_error(
