@@ -624,22 +624,50 @@ mod tests {
             win.to_string_lossy().to_string()
         } else if posix.is_file() {
             posix.to_string_lossy().to_string()
-        } else {
+        } else if cfg!(windows) {
             "python".to_string()
+        } else {
+            "python3".to_string()
         };
         (py, repo)
     }
 
     #[tokio::test]
     async fn test_warm_daemon_reuses_pid_and_shuts_down_cleanly() {
-        let (py, repo) = test_python_and_repo();
+        let (py, _) = test_python_and_repo();
         let state_dir = std::env::temp_dir().join(format!("kgsh_br_warm_{}", std::process::id()));
         let _ = fs::remove_dir_all(&state_dir);
         fs::create_dir_all(&state_dir).unwrap();
 
-        let mut bridge = PythonBridge::discover(Some(py));
-        bridge.workdir = Some(repo);
-        bridge.state_dir = state_dir.clone();
+        let script = state_dir.join("warm_daemon_stub.py");
+        fs::write(
+            &script,
+            r#"import json, os, sys
+if len(sys.argv) > 1 and sys.argv[1] == "--daemon":
+    for raw in sys.stdin.buffer:
+        if not raw.strip():
+            continue
+        req = json.loads(raw.decode("utf-8"))
+        rid = req.get("id")
+        act = req.get("action")
+        if act == "__ping__":
+            resp = {"id": rid, "ok": True, "data": {"pong": True, "pid": os.getpid()}}
+        else:
+            resp = {"id": rid, "ok": False, "error": f"Unknown bridge action: {act!r}"}
+        line = (json.dumps(resp, ensure_ascii=True) + "\n").encode("ascii")
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+    os._exit(0)
+"#,
+        )
+        .unwrap();
+
+        let bridge = PythonBridge::with_custom_args(
+            py,
+            None,
+            state_dir.clone(),
+            vec![script.to_string_lossy().to_string()],
+        );
         let clone = bridge.clone();
 
         let r1 = bridge.call("__ping__", json!({})).await.unwrap();
