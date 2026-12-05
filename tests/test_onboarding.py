@@ -1162,5 +1162,3 @@ def test_setup_mcp_with_skill_appends_updates_preserves_user_text_and_honors_dry
     assert "kaggle_quota" in updated
     assert updated.count("<!-- kgsh-agent-guide:start -->") == 1
 
-
-

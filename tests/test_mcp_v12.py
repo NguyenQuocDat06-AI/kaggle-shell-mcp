@@ -952,4 +952,3 @@ def test_mcp_resource_and_prompt_decorators_are_v1_fastmcp_compatible() -> None:
 
     assert resource_count == 3
     assert prompt_count == 3
-

@@ -517,7 +517,9 @@ from_env = ["HF_TOKEN", "MISSING_VAR"]
     monkeypatch.setattr(launcher, "launch_worker", _fake_launch)
     monkeypatch.setattr(launcher, "shutdown_slot", _fake_shutdown)
 
-    unchanged_sha = _sha256_bytes((proj / "unchanged.py").read_bytes())
+    unchanged_bytes = (proj / "unchanged.py").read_bytes()
+    unchanged_sha = _sha256_bytes(unchanged_bytes)
+    unchanged_size = len(unchanged_bytes)
 
     class _FakeClient:
         def __init__(self, settings: Settings, slot: str = "1", caller: str = "cli") -> None:
@@ -531,7 +533,7 @@ from_env = ["HF_TOKEN", "MISSING_VAR"]
             return {
                 "root": remote_path,
                 "files": {
-                    "unchanged.py": {"size": 6, "mtime": 1.0, "sha256": unchanged_sha},
+                    "unchanged.py": {"size": unchanged_size, "mtime": 1.0, "sha256": unchanged_sha},
                 },
                 "truncated": False,
             }
@@ -926,8 +928,10 @@ def test_watch_and_sync_once_delta_push_enforces_ignore_and_secrets(
     except OSError:
         pass
 
-    same_sha = _sha256_bytes((proj / "same.py").read_bytes())
-    ignore_sha = _sha256_bytes((proj / ".kgshignore").read_bytes())
+    same_bytes = (proj / "same.py").read_bytes()
+    ignore_bytes = (proj / ".kgshignore").read_bytes()
+    same_sha = _sha256_bytes(same_bytes)
+    ignore_sha = _sha256_bytes(ignore_bytes)
     pushed_archives: list[list[str]] = []
 
     class _WatchClient:
@@ -938,8 +942,8 @@ def test_watch_and_sync_once_delta_push_enforces_ignore_and_secrets(
             return {
                 "root": remote_path,
                 "files": {
-                    "same.py": {"size": 14, "mtime": 1.0, "sha256": same_sha},
-                    ".kgshignore": {"size": 52, "mtime": 1.0, "sha256": ignore_sha},
+                    "same.py": {"size": len(same_bytes), "mtime": 1.0, "sha256": same_sha},
+                    ".kgshignore": {"size": len(ignore_bytes), "mtime": 1.0, "sha256": ignore_sha},
                 },
                 "truncated": False,
             }

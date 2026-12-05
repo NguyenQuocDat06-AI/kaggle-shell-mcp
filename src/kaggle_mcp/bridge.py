@@ -85,11 +85,16 @@ def _supported_boot_kwargs(fn: Any) -> set[str] | None:
         try:
             worker_sig = inspect.signature(_launcher.launch_worker)
         except (TypeError, ValueError):
-            return set(params.keys())
+            return None if has_var_kw else set(params.keys())
         worker_params = worker_sig.parameters
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in worker_params.values()):
+        worker_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in worker_params.values())
+        if has_var_kw and worker_var_kw:
             return None
-        return set(params.keys()) | set(worker_params.keys())
+        if worker_var_kw:
+            return set(params.keys())
+        if has_var_kw:
+            return set(worker_params.keys()) | {"slots"}
+        return (set(params.keys()) & set(worker_params.keys())) | {"slots"}
     if has_var_kw:
         return None
     return set(params.keys())

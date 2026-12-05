@@ -70,18 +70,35 @@ kgsh init
 # 2. Chẩn đoán 8 lớp không tốn Quota GPU (Python/SDK, Auth, Quota, Comp, Network, GitHub, TUI, Orphan GPU)
 kgsh doctor
 
-# 3. Tự động gắn MCP vào Claude / Cursor / Windsurf / Codex / Antigravity (có backup an toàn)
-kgsh setup cursor        # hoặc: claude, windsurf, codex, antigravity (--dry-run để xem trước)
+# 3. Tự động gắn MCP + tạo hướng dẫn AI Agent cho Claude / Cursor / Windsurf / Codex / Antigravity
+kgsh setup cursor --with-skill   # hoặc: claude, windsurf, codex, antigravity (--dry-run để xem trước)
 
 # 4. Mở màn hình TUI Rust 60-FPS (lần đầu tự tải binary kgsh-tui dựng sẵn + kiểm tra SHA-256 Fail-Closed)
 kgsh ui
 ```
 
-### Điểm mới nổi bật trong bản `v1.1.0`
-- **Cài đặt 1 lệnh & Chẩn đoán 8 lớp (`kgsh init` / `doctor` / `setup`)**: Tự nhận diện username từ token `KGAT_...`, lưu `.env` an toàn (`0600`), kiểm tra toàn diện 8 tầng môi trường không tốn GPU và tự gắn cấu hình MCP cho 5 AI Client phổ biến.
-- **Gắn trực tiếp vào Kaggle Interactive Notebook đang mở (`kgsh attach` & MCP `kaggle_attach` — 14 công cụ MCP)**: Cắm trực tiếp URL Jupyter Proxy của notebook đang chạy vào một slot (`kgsh attach <url> -s 1`) qua kết nối TLS WebSocket IP-pinned chống SSRF, hiển thị huy hiệu `[ATTACHED]` trên TUI, và `kgsh down` chỉ tách kết nối an toàn mà không xóa notebook. Toàn bộ **14 MCP tools** hỗ trợ chuẩn **MCP 2026 `ToolAnnotations`** + tiến độ trực tiếp (`ctx.report_progress`) cho `kaggle_up`.
-- **Truyền tải phân mảnh đa GB có SHA-256 & Két bí mật trên RAM (`SecretsVault`)**: Đẩy/kéo file lớn ổn định qua tunnel bằng từng mảnh `16 MiB` kiểm tra `SHA-256` (`/fs/upload_chunk`, `/fs/download_range`, hỗ trợ tar streaming tới `20 GiB`) kèm thanh tiến trình `MB / tổng (%)` và bấm `Esc` hủy tức thì trong TUI. Nạp khóa API (`WANDB_API_KEY`, `HF_TOKEN`, ...) trực tiếp vào RAM worker qua `kgsh secret set/list/clear` — không bao giờ ghi xuống ổ đĩa và tự động che (redact) trong log/output.
-- **TUI phản hồi tức thì (`bridge.py --daemon`) & Trình soạn thảo Editor v2**: Sidecar NDJSON-RPC giữ sẵn tiến trình Python giúp thao tác Kaggle Hub/Quota/Boot giảm xuống dưới 100ms; `FileEditor` bổ sung **Undo/Redo** (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`), **Tìm kiếm Unicode** (`Ctrl+F`, `Enter`/`F3`, `Shift+F3`), và tính toán độ rộng hiển thị chuẩn `unicode-width` cho dấu tiếng Việt & ký tự CJK.
+### Điểm mới nổi bật trong bản `v1.2.0`
+- **Transport không cần Cloudflare & Smart Queue Auto-Retry (`--transport`, `--queue-timeout`, `--queue-retries`)**:
+  - Hỗ trợ 4 transport linh hoạt (`--transport auto|direct|cloudflare|tailscale|iroh` hoặc biến môi trường `KGSH_TRANSPORT`): **`direct`** (~12s kết nối thẳng Interactive Kernel Session qua Kaggle Jupyter Proxy, hủy gọn bằng `cancel_kernel_session` khi `kgsh down`), **`cloudflare`** (mặc định 12h chạy nền không cần giám sát), **`tailscale`** (12h chạy nền qua `tailscaled` userspace), và **`iroh`** (12h P2P `dumbpipe` + khung bắt tay xác thực `[kgsh-hs1]` qua Host SSE).
+  - *Lưu ý:* dùng `--transport direct` để thử nghiệm tương tác nhanh (~12s); dùng `cloudflare`, `tailscale`, `iroh`, hoặc `batch-run` cho các phiên train chạy nền **12 giờ** không cần mở máy.
+  - **Smart Queue Auto-Retry** (`--queue-timeout`, `--queue-retries <= 3`) tự hủy và đẩy lại kernel bị kẹt ở hàng đợi `QUEUED`.
+- **Bộ công cụ CLI hằng ngày (`kgsh.toml`, `run`, `watch`, `forward`, `gc`, `clean`)**:
+  - Cấu hình dự án tập trung trong `kgsh.toml` (kèm cảnh báo lệch `spec_hash` & lọc `.kgshignore` luôn chặn tuyệt đối `.env*`/`kaggle.json`/khóa bí mật kể cả khi có `!*.env`).
+  - `kgsh run <train.py|notebook.ipynb|cmd>` tự boot/tái sử dụng slot, nạp RAM secrets, đồng bộ delta chỉ những file thay đổi (`/fs/manifest`), chạy cả notebook `.ipynb` (`--nb-out`), tự kéo kết quả (`--pull`), tự tắt tiết kiệm GPU (`--down`) và thông báo khi xong (`--notify`).
+  - `kgsh watch` tự đồng bộ delta khi lưu file; `kgsh forward` chuyển tiếp HTTP loopback kép (`127.0.0.1`/`localhost`/`::1`, chặn cổng nội bộ `8765`) cho TensorBoard/Gradio/vLLM; `kgsh clean` dọn cache `/tmp/kgsh_cache/{pip,hf,torch}`; `kgsh gc [--apply]` dọn an toàn kernel/dataset tạm do `kgsh` tạo (mặc định `dry-run`, bảo vệ tuyệt đối tài nguyên đang chạy & của người dùng).
+- **Chuẩn MCP 2026 (17 Tools · 3 Resources · 3 Prompts) & Submission Gatekeeper**:
+  - Bổ sung `fs_inspect` (`list`, `read` kèm `sha256`, `inspect`, `find`, `du`), `kaggle_hub` (tìm dataset/model/comp, xem leaderboard & số lượt nộp trong ngày), `kaggle_submit` (bảo vệ bởi **Submission Gatekeeper** kiểm tra CSV chống NaN/Inf/rỗng/file bí mật & chặn dùng lượt nộp cuối cùng trong ngày trừ khi bật `allow_last_submission=True`), và mở rộng `fs_sync` với `patch_text` (khóa lạc quan SHA-256 trả HTTP `409` nếu lệch) và `publish_dataset` (đẩy thẳng từ VM lên GCS bằng presigned URL mà không cần để khóa Kaggle trên VM).
+  - Thêm 3 MCP Resources không tốn mạng & không lộ bí mật (`kgsh://sessions`, `kgsh://quota`, `kgsh://project`), 3 MCP Prompts (`kgsh_debug_oom`, `kgsh_train_and_monitor`, `kgsh_competition_submit`), và `kgsh setup <client> --with-skill`.
+- **Rust TUI v1.2 Cockpit (`kgsh-tui 1.2.0`) & Cảnh báo cgroup RAM 88%**:
+  - Bổ sung **Tab `3 Quick Attach`** trong modal Workers (`Ctrl+W`), chọn **Transport & Queue Retry (`sec/try`)** trong Tab `2 Boot`, biểu đồ **Loss Sparkline** trực tiếp trên khung Logs, **Co-Pilot Split Shell** (`Alt+1` Tổng hợp / `Alt+2` Người dùng / `Alt+3` Agent MCP trực tiếp), và cảnh báo tự động **Disk `>= 85%` / cgroup RAM `>= 88%`** (`RAM_BRAKE_WARNING`, tùy chọn webhook `KGSH_WEBHOOK_URL` trong RAM Vault).
+
+| Transport | Thời gian khởi động | Thời lượng / Chế độ | Cần Cloudflare? | Phù hợp nhất cho |
+| :--- | :--- | :--- | :--- | :--- |
+| **`direct`** | **~12s** | Phiên Interactive Session (`cancel_kernel_session` khi tắt) | **Không** (Kaggle Proxy) | Debug tương tác nhanh, REPL, `kgsh run` lặp nhanh |
+| **`cloudflare`** *(mặc định `auto`)* | ~45–90s | **12h chạy nền** (`8h40m` TPU) | Có (QUIC -> HTTP/2) | Train dài không cần giám sát, không cần cấu hình |
+| **`tailscale`** | ~45–90s | **12h chạy nền** (`8h40m` TPU) | **Không** (`TS_AUTHKEY`) | Train dài qua mạng riêng Tailscale |
+| **`iroh`** | ~45–90s | **12h chạy nền** (`8h40m` TPU) | **Không** (`dumbpipe` P2P + `[kgsh-hs1]`) | Train dài P2P không cần Cloudflare/Tailscale |
+| **`batch-run`** *(offline)* | ~45–90s | **12h chạy nền** khóa mạng (`enable_internet=False`) | **Không** (Host SSE) | GPU thi đấu khóa mạng (`L4x4`, `RTX Pro 6000`, `TPU`) |
 
 ### 3. Build từ mã nguồn GitHub (Dành cho developer)
 
@@ -102,40 +119,48 @@ cargo build --release --manifest-path tui/Cargo.toml
 | :--- | :--- | :--- |
 | **Toàn cục** | `F1` / `F2` / `F3` / `F4` | Chuyển nhanh Preset: `Cockpit` · `Dual Files` · `Jobs & GPU` · `Kaggle Hub` |
 | | `Tab` / `Alt+←` `Alt+→` | Đổi focus panel `TRÁI <-> PHẢI` |
-| | `Ctrl+W` / `F5` / `Ctrl+K` / `?` | Quản lý Slot (`[ATTACHED]`) & Quota / Boot Profiles / Command Palette / Trợ giúp |
-| | `z` / `m` / `a` / `T` / `Esc` | Phóng to 100% panel / Đổi nội dung panel / Menu ngữ cảnh / Telemetry / Hủy truyền file |
+| | `Ctrl+W` / `F5` / `Ctrl+K` / `?` | Quản lý Slot (`Tab 2` Boot/Transport/Queue Retry, `Tab 3` Quick-Attach) & Quota / Command Palette / Trợ giúp |
+| | `z` / `m` / `a` / `T` / `Esc` | Phóng to 100% panel / Đổi nội dung panel / Menu ngữ cảnh / Telemetry (`Disk>=85%`, `RAM>=88%`) / Hủy truyền file |
 | | `F8` | Bật/tắt chế độ chuột TUI để bôi đen native của Windows Terminal |
 | **Chọn & Copy** | `Shift` / `Ctrl+Shift` + `↑↓←→` | Bôi chọn văn bản sạch trong `FileEditor`, `Shell`, `Logs`, `PreviewDrawer` & ô nhập |
 | | Kéo chuột trái | Bôi và tự copy nội dung sạch (tự cắt viền `│` và số dòng) |
 | **Editor v2** | `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) | Hoàn tác / Làm lại (lịch sử 100 bước; chuẩn độ rộng Unicode cho tiếng Việt & CJK) |
 | | `Ctrl+F` · `Enter` / `F3` · `Shift+F3` | Mở thanh Tìm kiếm · Khớp kế tiếp · Khớp trước (`Esc` đóng thanh Tìm kiếm trước) |
-| **Shell (`F1`)** | `i` / `Enter` · `:run <lệnh>` · `Alt+Enter` | Vào chế độ gõ lệnh · Chạy vòng lặp `for`/train stream output trực tiếp |
+| **Co-Pilot Shell (`F1`)** | `Alt+1` / `Alt+2` / `Alt+3` | Đổi chế độ Shell: `Unified` / `Human` / `Agent Live (MCP)` (khung Jobs vẽ biểu đồ Loss Sparkline) |
+| | `i` / `Enter` · `:run <lệnh>` · `Alt+Enter` | Vào chế độ gõ lệnh · Chạy vòng lặp `for`/train stream output trực tiếp |
 | **Files (`F2`)** | `←` / `→` · `Enter` · `v` | Lên thư mục cha (nhớ con trỏ) / Vào thư mục hoặc Preview (2× mở Editor) / Drawer |
 | | `Space` / `Shift+A` / `t` / `c` `x` `p` | Đánh dấu / Chọn hết / Truyền phân mảnh có tiến trình `MB/%` / Clipboard chéo |
 | | `n` / `N` / `R` / `d` / `/` / `u` / `Shift+X` | Tạo file / Tạo thư mục / Đổi tên / Xóa (2×) / Tìm kiếm / `DU%` / Chạy script xem Live Logs |
 
 ---
 
-## Quy trình mẫu (Multi-GPU, Attach Notebook, Secrets RAM & Competition)
+## Quy trình mẫu (Direct ~12s, `kgsh run`, `watch`, `forward`, `gc` & Competition)
 
 ```powershell
-# 1. Chạy song song 2 máy T4x2 (4 GPU = 60 GB VRAM), nạp secret trên RAM & chia experiment
-kgsh up -s 1,2
+# 1. Boot nhanh ~12s không cần Cloudflare & chạy script/notebook với delta sync + tự tắt
+kgsh up -s 1 --transport direct
+kgsh run train.py -- --epochs 5 --pull .\outputs --down --notify
+kgsh run experiment.ipynb --nb-out executed.ipynb -s 1
+
+# 2. Theo dõi tự đồng bộ delta, chuyển tiếp TensorBoard (loopback) & dọn dẹp an toàn
+kgsh watch . /kaggle/working/my_app -s 1 --interval 0.8
+kgsh forward 6006 -s 1
+kgsh clean -s 1
+kgsh gc                     # Xem trước dry-run; thêm --apply để xóa tài nguyên tạm của kgsh
+
+# 3. Chạy song song 2 máy T4x2 12h chạy nền (có Smart Queue Auto-Retry & RAM secrets)
+kgsh up -s 1,2 --transport cloudflare --queue-timeout 180 --queue-retries 3
 kgsh secret set --from-env WANDB_API_KEY -s 1
-kgsh secret list -s 1
-kgsh push .\my_app /kaggle/working -s 1
-kgsh push .\my_app /kaggle/working -s 2
 kgsh spawn -s 1 --gpus 0 "python my_app/train.py --seed 1" --name s1g0
 kgsh spawn -s 1 --gpus 1 "python my_app/train.py --seed 2" --name s1g1
-kgsh secret clear -s 1
 kgsh down -s all
 
-# 2. Gắn vào Kaggle Interactive Notebook đang mở (không tốn thêm slot commit, tách an toàn)
+# 4. Gắn vào Kaggle Interactive Notebook đang mở (hoặc Ctrl+W -> Tab 3 Quick Attach trong TUI)
 kgsh attach "https://<proxy-host>/k/<id>/<token>/proxy" -s 1
 kgsh ui -s 1
 kgsh down -s 1
 
-# 3. Đẩy chạy Competition khóa mạng (L4x4 / RTX Pro 6000) & đọc live log qua Host SSE
+# 5. Đẩy chạy Competition khóa mạng (L4x4 / RTX Pro 6000) & đọc live log qua Host SSE
 kgsh wheels peft bitsandbytes --slug lora --py 312
 kgsh batch-run "torchrun --nproc_per_node=4 train.py" --path .\solution -a rtx6000 --comp ten-cuoc-thi --wheels ten_ban/kgsh-wheels-lora
 kgsh batch-logs -s batch-1 --tail 80

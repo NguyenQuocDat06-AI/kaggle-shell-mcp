@@ -2,6 +2,44 @@
 
 All notable changes to **`kaggle-shell-mcp`** (`kgsh`) will be documented in this file.
 
+## [1.2.0] - 2026-12-05
+
+### Added
+- **Zero-Cloudflare Transports, Smart Queue Watchdog & Managed Resource GC (`launcher.py`, `p2p.py`, `gc.py`, `config.py`)**:
+  - Added selectable `--transport <auto|direct|cloudflare|tailscale|iroh>` (plus `KGSH_TRANSPORT` env default) across `kgsh up`, `kaggle_up`, `kgsh.toml`, and Rust TUI Boot modal:
+    - `direct`: boots a fast (~12s) Kaggle Interactive Kernel Session via `kagglesdk` and attaches over Kaggle's Jupyter Proxy—zero Cloudflare dependency, cancelled cleanly via `cancel_kernel_session` on `kgsh down` without deleting the kernel (note: interactive session pool; use `cloudflare`/`tailscale`/`iroh` or `batch-run` for 12h unattended background runs).
+    - `tailscale`: 12h background commit worker over userspace `tailscaled --tun=userspace-networking` (`TS_AUTHKEY`, zero Cloudflare).
+    - `iroh`: 12h background commit worker over `dumbpipe listen-tcp --host 127.0.0.1:8765` P2P tunnel with sealed `[kgsh-hs1]` Host SSE ticket discovery and local loopback forwarder (`p2p.py`).
+    - `cloudflare`: default 12h unattended background commit worker when `transport="auto"` and `KGSH_TRANSPORT` is unset.
+  - Added **Smart Queue Auto-Retry** (`--queue-timeout`, `--queue-retries`, hard-capped at `<= 3` retries) to cancel and re-push commit kernels that stall in `QUEUED` with jittered backoff.
+  - Added **`kgsh gc [--apply] [--no-datasets] [--no-kernels] [--json]`** (`gc.py`), defaulting to safe `dry-run` mode, discovering and cleaning only stale `kgsh`-managed ephemeral kernels (`kgsh-*`, `kaggle-mcp-worker*`) and temporary datasets (`kgsh-code*`, `kgsh-wheels*`, `kaggle-mcp-state*`) while fail-closed protecting active local sessions, `RUNNING`/`QUEUED` kernels, and all user-authored resources.
+  - Added **Brokered Presigned GCS Split-Protocol (`p2p.py`, `client.py`, `worker_template.py`)** (`fs_sync(direction="publish_dataset")`): local host negotiates `start_blob_upload` and keeps the opaque blob token local, worker streams the file directly to `https://storage.googleapis.com` / `https://*.googleapis.com`, and local host finalizes the Kaggle Dataset—zero Kaggle credentials required on the worker.
+- **Everyday CLI Workflows (`project.py`, `runner.py`, `forward.py`, `sync.py`)**:
+  - Added declarative **`kgsh.toml`** project config (`[worker]` hardware/transport/mounts/setup/queue retry + `[secrets] from_env = [...]` variable names only) with canonical 12-hex `spec_hash` drift detection and **`.kgshignore`** support (secrets remain unconditionally excluded even if `!*.env` is present).
+  - Added **`kgsh run <script.py|notebook.ipynb|cmd>`** (`-s`, `-d/--detach`, `--gpus`, `--pull`, `--down`, `--notify`, `--nb-out`): auto-boots/reuses slot, injects RAM secrets, performs delta manifest sync, runs `[worker].setup`, executes scripts or `.ipynb` notebooks via a stdlib notebook runner (pulling executed `.ipynb` even on cell error), streams logs, optionally pulls artifacts, shuts down on `--down`, and emits terminal bell / shell-free OS notifications.
+  - Added **`kgsh watch [local_dir] [remote_path] [--interval 0.8]`**: debounced cross-platform file watcher pushing only changed non-secret files via delta sync.
+  - Added **`kgsh forward <port|local:remote|bind:local:remote> [--bind 127.0.0.1]`**: strict dual-loopback HTTP port forwarder for TensorBoard, Gradio, or vLLM dashboards on the Kaggle VM.
+  - Added **`kgsh clean [-s slot]`**: clears worker `/tmp/kgsh_cache/{pip,hf,torch}` scratch caches and stale finished logs (protecting active job logs and refusing symlinks).
+- **Worker Runtime v1.2 (`remote/worker_template.py`, `client.py`, `sync.py`)**:
+  - Automatic `/tmp/kgsh_cache/{pip,hf,torch}` redirection (`PIP_CACHE_DIR`, `HF_HOME`, `TORCH_HOME`) to preserve `/kaggle/working`'s 19.5 GB snapshot budget, paired with `POST /fs/clean_cache`.
+  - Added atomic **`POST /fs/patch_text`** (mandatory 64-hex `expected_sha256` optimistic lock returning HTTP `409` on drift, per-path lock, 10 MiB cap, symlink guard, `fsync` + `os.replace`) and **`POST /fs/read_lines`**.
+  - Added bounded **`POST /fs/manifest`** and local `sync.py` delta helpers (`load_kgshignore`, `build_local_manifest`, `compute_delta_files`, `pack_selected_files_tar_gz`, `WorkerClient.fs_push_tar_bytes`).
+  - Added cgroup v2/v1 host RAM telemetry (`cgroup_ram_pct` with `memory.max == "max"` `/proc/meminfo` fallback), `/kaggle/working` usage (`disk_working_pct`), structured job failure classification (`HOST_RAM_OOM`, `CUDA_VRAM_OOM`, `WORKING_DISK_FULL`), **88% RAM Brake Warning** (`RAM_BRAKE_WARNING`, `critical` at `>= 95%`), and optional `KGSH_WEBHOOK_URL` (RAM vault) alert dispatch (300s cooldown).
+  - Added **`[kgsh-hs1]`** authenticated handshake envelopes (`SHAKE256-CTR + HMAC-SHA256` EtM) emitted over stdout/Host SSE for zero-secret worker discovery.
+- **MCP 2026 Upgrade, Submission Gatekeeper & Agent Skill Generation (`server.py`, `kaggle_hub.py`, `onboarding.py`)**:
+  - Expanded MCP surface to **17 annotated tools** (all carrying 4-boolean MCP 2026 `ToolAnnotations`): added `fs_inspect` (`list`, `read`, `inspect`, `find`, `du`), `kaggle_hub` (`search`, `inspect`, `leaderboard`, `submissions`), `kaggle_submit` (with built-in **Submission Gatekeeper**), and extended `fs_sync` with `direction="patch_text"` and `direction="publish_dataset"`.
+  - Added **3 zero-network, secret-free MCP Resources** (`kgsh://sessions`, `kgsh://quota`, `kgsh://project`) and **3 reusable MCP Prompts** (`kgsh_debug_oom`, `kgsh_train_and_monitor`, `kgsh_competition_submit`).
+  - Added **Submission Gatekeeper (`kaggle_hub.py`)**: validates CSV existence, UTF-8/non-binary, non-empty headers/rows, duplicate/blank headers, ragged rows, empty cells, `NaN`/`Inf` values, blocks secret files, guards daily submission quota (refusing the very last daily submission unless `allow_last_submission=True`), and rejects multi-file remote pulls.
+  - Added **`kgsh setup <client> --with-skill`** (`onboarding.py`): idempotently creates/updates client-specific `kgsh` AI Agent guides (`CLAUDE.md`, `.cursor/rules/kgsh.mdc`, `.windsurfrules`, `AGENTS.md`, `.gemini/kgsh_guide.md`) using `<!-- kgsh-agent-guide:start/end -->` markers.
+- **Rust TUI v1.2 Cockpit (`tui/`, `bridge.py`)**:
+  - Upgraded `kgsh-tui` to `1.2.0` with **Tab `3 Quick Attach`** in the Workers modal (`Ctrl+W` / `F5`), **Transport selector** (`auto`/`direct`/`cloudflare`/`tailscale`/`iroh`) & **Queue Retry (`sec/try`)** controls in the Boot modal, live **Loss Sparkline** (`tui/src/app/metrics.rs`), **Co-Pilot Split Shell** (`Alt+1` Unified / `Alt+2` Human / `Alt+3` Agent Live), and **Disk `>= 85%` / cgroup RAM `>= 88%`** telemetry warnings.
+
+### Security
+- **Authenticated `[kgsh-hs1]` Handshake (`p2p.py`, `worker_template.py`)**: Uses stdlib-only `SHAKE256-CTR` + `HMAC-SHA256` Encrypt-then-MAC with per-message 16-byte random nonces, domain-separated keys derived from `worker_token`, constant-time tag verification prior to decryption, replay nonce tracking, and timestamp freshness checks.
+- **Strict Dual-Loopback Port Forwarding (`forward.py`, `client.py`, `worker_template.py`)**: Refuses non-loopback local bind hosts (only `127.0.0.1`, `localhost`, `::1`), restricts remote worker proxy targets to `127.0.0.1:1024..65535` excluding internal RPC port `8765`, strips RFC 7230 hop-by-hop headers & CRLF, blocks `Transfer-Encoding`/duplicate `Content-Length` smuggling, and enforces concurrency (`BoundedSemaphore(16)` -> HTTP `429`) and payload size caps (`16 MiB` worker / `32 MiB` forwarder -> HTTP `413`).
+- **DNS-Pinned Presigned GCS & Webhook SSRF Protections (`p2p.py`, `client.py`, `worker_template.py`)**: Validates strict `https://storage.googleapis.com` / `https://*.googleapis.com` (port 443, no userinfo/backslashes/IP literals), blocks non-public/CGNAT/NAT64/Teredo/metadata IPs, pins resolved IPs via `_PinnedHTTPSConnection` (no redirects), opens files with `O_NOFOLLOW` + `fstat`, and redacts presigned URLs/signatures/blob tokens from all errors and logs.
+- **Secret-Free `kgsh.toml`, `.kgshignore`, MCP Resources & Gatekeeper (`project.py`, `sync.py`, `server.py`, `kaggle_hub.py`)**: Rejects literal secrets/tokens and protected system env vars in `kgsh.toml`, unconditionally excludes secret files and symlinks during delta sync even when `.kgshignore` contains `!*.env`, allowlist-sanitizes MCP Resources (`worker_token` and `/k/<id>/<tok>` tokens strictly redacted), and blocks submitting credential files via `kaggle_submit`.
+
 ## [1.1.0] - 2026-12-04
 
 ### Added

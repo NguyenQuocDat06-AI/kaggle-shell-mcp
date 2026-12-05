@@ -619,5 +619,3 @@ def test_bridge_boot_passes_transport_and_queue_retry_with_signature_compat(monk
     assert res_real_wrap == {"slot": "1", "ok": True}
     assert captured_real_worker == [{"slot": "1", "accelerator": "NvidiaTeslaT4"}]
 
-
-
