@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import random
 import secrets
 import shutil
 import sys
@@ -38,6 +39,92 @@ TERMINAL_KERNEL_STATUSES = {
     "CANCEL_ACKNOWLEDGED",
     "CANCEL_REQUESTED",
 }
+VALID_TRANSPORTS = frozenset({"auto", "direct", "cloudflare", "tailscale", "iroh"})
+MAX_QUEUE_RETRIES = 3
+
+
+def resolve_transport(transport: str | None, settings: Settings) -> str:
+    """Resolve `transport` (`auto|direct|cloudflare|tailscale|iroh`) using `KGSH_TRANSPORT` fallback."""
+    raw = (transport or "auto").strip().lower()
+    if raw in {"", "auto"}:
+        cfg_default = (getattr(settings, "default_transport", "") or "").strip().lower()
+        if cfg_default and cfg_default != "auto":
+            if cfg_default not in VALID_TRANSPORTS:
+                raise ValueError(
+                    f"Unsupported KGSH_TRANSPORT={cfg_default!r}. "
+                    "Choose from: auto, direct, cloudflare, tailscale, iroh."
+                )
+            return cfg_default
+        return "cloudflare"
+    if raw not in VALID_TRANSPORTS:
+        raise ValueError(
+            f"Unsupported transport {transport!r}. "
+            "Choose from: auto, direct, cloudflare, tailscale, iroh."
+        )
+    return raw
+
+
+def _clamp_queue_retries(queue_retries: int) -> int:
+    """Hard-cap queue auto-retries to [0, MAX_QUEUE_RETRIES] to prevent Kaggle API spam."""
+    try:
+        val = int(queue_retries or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(MAX_QUEUE_RETRIES, val))
+
+
+def _extract_op_field(obj: Any, *names: str) -> Any:
+    """Read a field from a dict or protobuf/KaggleObject response regardless of camelCase/snake_case."""
+    if obj is None:
+        return None
+    for name in names:
+        if isinstance(obj, dict):
+            val = obj.get(name)
+        else:
+            val = getattr(obj, name, None)
+        if val not in (None, ""):
+            return val
+    return None
+
+
+def _cancel_kernel_session_api(api: Any, kernel_session_id: int) -> None:
+    """Cancel an interactive Kaggle Kernel Session via kagglesdk without deleting the kernel."""
+    from kagglesdk.kernels.types.kernels_api_service import ApiCancelKernelSessionRequest
+
+    req = ApiCancelKernelSessionRequest()
+    req.kernel_session_id = int(kernel_session_id)
+    with protect_stdout(), api.build_kaggle_client() as kaggle:
+        kaggle.kernels.kernels_api_client.cancel_kernel_session(req)
+
+
+def _fetch_sealed_handshake_from_sse(
+    api: Any,
+    kernel_ref: str,
+    version_number: int | None,
+    worker_token: str,
+    session_id: str,
+    *,
+    wait_sec: float = 4.0,
+) -> dict[str, Any] | None:
+    """Read Host SSE logs (`kernels_logs_stream`) and open the newest sealed `[kgsh-hs1]` frame."""
+    from .batch import collect_stream_window
+    from .p2p import open_handshake_payload
+
+    base_ref = strip_kernel_version(kernel_ref)
+    ver_ref = f"{base_ref}/{version_number}" if version_number else base_ref
+    try:
+        with protect_stdout():
+            gen = api.kernels_logs_stream(ver_ref)
+            raw_log, _eof = collect_stream_window(gen, wait_sec=wait_sec)
+        if not raw_log:
+            return None
+        return open_handshake_payload(
+            worker_token,
+            raw_log,
+            expected_session_id=session_id,
+        )
+    except Exception:
+        return None
 
 
 def strip_kernel_version(kernel_ref: str) -> str:
@@ -300,12 +387,26 @@ def build_bootstrap_bundle(
     accelerator: str | None = None,
     competition: str | list[str] | None = None,
     mount_models: list[str] | None = None,
+    transport: str = "cloudflare",
+    zero_secret: bool = False,
 ) -> Path:
     s = normalize_slot(slot)
     acc_spec = resolve_accelerator(accelerator, gpu=gpu)
     kernel_ref = settings.kernel_ref_for_slot(s, mode="live")
     kernel_slug = settings.kernel_slug_for_slot(s, mode="live")
     state_ds_ref = settings.state_dataset_ref_for_slot(s)
+
+    norm_transport = (transport or "cloudflare").strip().lower()
+    if norm_transport == "auto":
+        norm_transport = "cloudflare"
+    if norm_transport not in {"cloudflare", "tailscale", "iroh"}:
+        raise ValueError(
+            f"Unsupported bootstrap bundle transport {transport!r} (expected cloudflare, tailscale, or iroh)."
+        )
+    if norm_transport == "tailscale" and not settings.ts_authkey:
+        raise ValueError(
+            "Transport 'tailscale' requires TS_AUTHKEY to be configured in settings/environment."
+        )
 
     ensure_secure_state_dir(STATE_DIR)
     bundle_dir = STATE_DIR / f"build_bundle_{s}_{session_id[:6]}"
@@ -314,20 +415,26 @@ def build_bootstrap_bundle(
     template_path = Path(__file__).resolve().parent / "remote" / "worker_template.py"
     template_code = template_path.read_text(encoding="utf-8")
 
-    worker_cfg = {
+    worker_cfg: dict[str, Any] = {
         "session_id": session_id,
         "slot": s,
         "worker_token": worker_token,
         "kaggle_username": settings.kaggle_username,
-        "kaggle_secret": settings.kaggle_secret,
-        "state_dataset_ref": state_ds_ref,
-        "ts_authkey": settings.ts_authkey,
+        "transport": norm_transport,
+        "zero_secret": bool(zero_secret),
         "ts_hostname": settings.ts_hostname_for_slot(s),
         "idle_timeout_sec": max(0, int(idle_timeout_min) * 60),
         "max_lifetime_sec": acc_spec.max_lifetime_sec,
         "drain_at_sec": acc_spec.drain_at_sec,
         "rpc_port": 8765,
     }
+    if not zero_secret:
+        worker_cfg["kaggle_secret"] = settings.kaggle_secret
+        worker_cfg["state_dataset_ref"] = state_ds_ref
+        worker_cfg["ts_authkey"] = settings.ts_authkey
+    elif norm_transport == "tailscale":
+        worker_cfg["ts_authkey"] = settings.ts_authkey
+
     b64_cfg = base64.b64encode(json.dumps(worker_cfg).encode("utf-8")).decode("ascii")
     rendered_worker = template_code.replace("__BOOTSTRAP_CONFIG_B64__", b64_cfg)
     (bundle_dir / "bootstrap_worker.py").write_text(rendered_worker, encoding="utf-8")
@@ -373,6 +480,253 @@ def _emit_progress(
         progress_cb(progress, total, message)
 
 
+def _launch_direct_worker(
+    settings: Settings,
+    *,
+    s: str,
+    acc_spec: Any,
+    wait_ready_sec: int,
+    force_new: bool,
+    existing: ActiveSession | None,
+    mount_datasets: list[str] | None,
+    competition: str | list[str] | None,
+    mount_models: list[str] | None,
+    spec_hash: str,
+    progress_cb: Callable[[float, float | None, str], None] | None,
+) -> dict[str, Any]:
+    """Boot a fast (~12s) interactive Kaggle Kernel Session via kagglesdk and attach to its Jupyter Proxy."""
+    kernel_ref = settings.kernel_ref_for_slot(s, mode="live")
+    ds_list = normalize_str_list(mount_datasets)
+    comp_list = normalize_str_list(competition)
+    mdl_list = normalize_str_list(mount_models)
+
+    if existing and existing.attached and existing.transport != "direct" and existing.kernel_session_id is None:
+        if not force_new and existing.base_url:
+            ping = probe_worker_ping(existing.base_url, existing.session_id)
+            if ping:
+                _emit_progress(
+                    progress_cb,
+                    100.0,
+                    100.0,
+                    f"[slot={s}] Reused attached notebook worker ({existing.accelerator})",
+                )
+                return {
+                    "slot": s,
+                    "attached": True,
+                    "transport": existing.transport or "attached",
+                    "reused_existing": True,
+                    "session_id": existing.session_id,
+                    "kernel_ref": existing.kernel_ref,
+                    "accelerator": existing.accelerator,
+                    "endpoint": redact_proxy_url(existing.base_url),
+                    "uptime_sec": ping.get("uptime_sec"),
+                }
+        raise RuntimeError(
+            f"Slot '{s}' is attached to an interactive Kaggle Notebook ({existing.kernel_ref}). "
+            f"Refusing to push a managed worker over an attached slot; call `kaggle_down(slot='{s}')` "
+            "to detach first or choose another slot (e.g. slot='2')."
+        )
+
+    if existing and existing.transport == "direct" and not force_new and existing.base_url:
+        ping = probe_worker_ping(existing.base_url, existing.session_id)
+        if ping:
+            _emit_progress(
+                progress_cb,
+                100.0,
+                100.0,
+                f"[slot={s}] Reused direct interactive worker ({existing.accelerator})",
+            )
+            return {
+                "slot": s,
+                "transport": "direct",
+                "attached": True,
+                "reused_existing": True,
+                "session_id": existing.session_id,
+                "kernel_ref": existing.kernel_ref,
+                "kernel_session_id": existing.kernel_session_id,
+                "accelerator": existing.accelerator,
+                "spec_hash": existing.spec_hash,
+                "endpoint": redact_proxy_url(existing.base_url),
+                "uptime_sec": ping.get("uptime_sec"),
+            }
+
+    api = get_kaggle_api(settings)
+
+    if existing and existing.kernel_session_id is not None:
+        with contextlib.suppress(Exception):
+            _cancel_kernel_session_api(api, existing.kernel_session_id)
+
+    warnings: list[str] = []
+    if ds_list or comp_list or mdl_list:
+        warn_msg = (
+            "Kaggle's interactive create_kernel_session API (--transport direct) cannot attach new "
+            "datasets/competitions/models dynamically without a pre-saved kernel. "
+            "Use `--transport cloudflare` for declarative source mounts, or download data inside the session."
+        )
+        warnings.append(warn_msg)
+        _emit_progress(progress_cb, 5.0, 100.0, f"[slot={s}] Warning: {warn_msg}")
+
+    from kagglesdk.kernels.types.kernels_api_service import ApiCreateKernelSessionRequest
+
+    req = ApiCreateKernelSessionRequest()
+    req.slug = kernel_ref
+    req.language = "python"
+    req.kernel_type = "notebook"
+    req.enable_internet = True
+    if acc_spec.machine_shape:
+        req.machine_shape = acc_spec.machine_shape
+
+    kernel_session_id: int | None = None
+    jupyter_url = ""
+    total_wait = max(15, int(wait_ready_sec))
+    wait_start = time.monotonic()
+    deadline = wait_start + total_wait
+
+    try:
+        _emit_progress(
+            progress_cb,
+            10.0,
+            100.0,
+            f"[slot={s}] Requesting direct interactive session {kernel_ref} ({acc_spec.label})",
+        )
+        record_local_activity(
+            s,
+            "mcp",
+            "boot_start",
+            f"Provisioning direct session slot '{s}' ({acc_spec.label}) -> {kernel_ref}",
+        )
+
+        with protect_stdout(), api.build_kaggle_client() as kaggle:
+            op = kaggle.kernels.kernels_api_client.create_kernel_session(req)
+            raw_ksid = _extract_op_field(getattr(op, "metadata", None), "kernelSessionId", "kernel_session_id")
+            if raw_ksid is not None:
+                kernel_session_id = int(raw_ksid)
+
+            op_name = str(getattr(op, "name", "") or "").strip()
+            while not bool(getattr(op, "done", False)):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting for direct Kaggle kernel session ({kernel_ref}) after {total_wait}s."
+                    )
+                if not op_name:
+                    raise RuntimeError("Kaggle create_kernel_session returned an incomplete operation without a name.")
+                elapsed = max(0.0, time.monotonic() - wait_start)
+                pct = min(75.0, round(15.0 + 60.0 * (elapsed / total_wait), 1))
+                _emit_progress(
+                    progress_cb,
+                    pct,
+                    100.0,
+                    f"[slot={s}] Provisioning direct interactive VM ({int(elapsed)}s/{total_wait}s)",
+                )
+                time.sleep(1.5)
+                op = kaggle.common.operations_client.get_operation(name=op_name)
+                raw_ksid = _extract_op_field(
+                    getattr(op, "metadata", None), "kernelSessionId", "kernel_session_id"
+                )
+                if raw_ksid is not None:
+                    kernel_session_id = int(raw_ksid)
+
+        op_err = getattr(op, "error", None)
+        if op_err:
+            err_msg = _extract_op_field(op_err, "message") or str(op_err)
+            raise RuntimeError(f"Direct Kaggle session creation failed: {err_msg}")
+
+        resp_obj = getattr(op, "response", None)
+        if kernel_session_id is None:
+            raw_ksid = _extract_op_field(resp_obj, "kernelSessionId", "kernel_session_id")
+            if raw_ksid is not None:
+                kernel_session_id = int(raw_ksid)
+
+        jupyter_url = str(_extract_op_field(resp_obj, "jupyterUrl", "jupyter_url") or "").strip()
+        if not jupyter_url:
+            raise RuntimeError(
+                f"Kaggle create_kernel_session completed for {kernel_ref} without returning a jupyterUrl."
+            )
+
+        _emit_progress(
+            progress_cb,
+            80.0,
+            100.0,
+            f"[slot={s}] Direct interactive VM ready (session_id={kernel_session_id}); attaching daemon",
+        )
+
+        # Lazy import to avoid circular dependencies with attach.py
+        from . import attach
+
+        attach_res = attach.attach_session(jupyter_url, slot=s, force=True, caller="mcp")
+
+        saved = load_active_session(s)
+        if saved is None:
+            raise RuntimeError(f"Direct attach did not persist ActiveSession for slot '{s}'.")
+
+        detected_acc = str(saved.accelerator or "").strip()
+        final_acc = (
+            acc_spec.label
+            if detected_acc in {"", "Attached", "CPU (Attached)"} and acc_spec.machine_shape
+            else (detected_acc or acc_spec.label)
+        )
+        saved.kernel_session_id = kernel_session_id
+        saved.transport = "direct"
+        saved.spec_hash = spec_hash
+        saved.kernel_ref = kernel_ref
+        saved.accelerator = final_acc
+        saved.competition = ",".join(comp_list)
+        saved.attached = True
+        save_active_session(saved, slot=s)
+
+        redacted_ep = redact_proxy_url(saved.base_url, extra_secrets=(jupyter_url,))
+        record_local_activity(
+            s,
+            "mcp",
+            "boot_ready",
+            f"Slot '{s}' LIVE via direct ({final_acc})",
+            detail=redacted_ep,
+        )
+        _emit_progress(
+            progress_cb,
+            100.0,
+            100.0,
+            f"[slot={s}] Direct worker LIVE ({final_acc})",
+        )
+        out: dict[str, Any] = {
+            "slot": s,
+            "transport": "direct",
+            "attached": True,
+            "reused_existing": False,
+            "session_id": saved.session_id,
+            "kernel_ref": kernel_ref,
+            "kernel_session_id": kernel_session_id,
+            "accelerator": final_acc,
+            "spec_hash": spec_hash,
+            "endpoint": redacted_ep,
+            "gpus": attach_res.get("gpus", []),
+            "uptime_sec": attach_res.get("uptime_sec"),
+        }
+        if warnings:
+            out["warnings"] = warnings
+        return out
+    except Exception as exc:
+        if kernel_session_id is not None:
+            with contextlib.suppress(Exception):
+                _cancel_kernel_session_api(api, kernel_session_id)
+        safe_msg = redact_proxy_url(
+            str(exc),
+            extra_secrets=(jupyter_url,) if jupyter_url else (),
+        )
+        record_local_activity(
+            s,
+            "mcp",
+            "boot_error",
+            f"Direct session failed for slot '{s}' ({kernel_ref})",
+            detail=safe_msg,
+        )
+        if isinstance(exc, TimeoutError):
+            raise TimeoutError(safe_msg) from None
+        if isinstance(exc, ValueError):
+            raise ValueError(safe_msg) from None
+        raise RuntimeError(safe_msg) from None
+
+
 def launch_worker(
     settings: Settings,
     gpu: bool = True,
@@ -387,16 +741,39 @@ def launch_worker(
     competition: str | list[str] | None = None,
     mount_models: list[str] | None = None,
     progress_cb: Callable[[float, float | None, str], None] | None = None,
+    transport: str = "auto",
+    queue_timeout_sec: int = 0,
+    queue_retries: int = 0,
+    spec_hash: str = "",
+    zero_secret: bool = False,
 ) -> dict[str, Any]:
-    """Start or reuse a headless Kaggle worker in `slot` (supports parallel multi-slot GPU runs)."""
+    """Start or reuse a Kaggle worker in `slot` (supports direct, cloudflare, tailscale, and iroh transports)."""
     s = normalize_slot(slot)
     acc_spec = resolve_accelerator(accelerator, gpu=gpu)
+    norm_transport = resolve_transport(transport, settings)
+    existing = load_active_session(s)
+
+    if norm_transport == "direct":
+        return _launch_direct_worker(
+            settings,
+            s=s,
+            acc_spec=acc_spec,
+            wait_ready_sec=wait_ready_sec,
+            force_new=force_new,
+            existing=existing,
+            mount_datasets=mount_datasets,
+            competition=competition,
+            mount_models=mount_models,
+            spec_hash=spec_hash,
+            progress_cb=progress_cb,
+        )
+
     kernel_ref = settings.kernel_ref_for_slot(s, mode="live")
+    base_kref = strip_kernel_version(kernel_ref)
     state_ds_ref = settings.state_dataset_ref_for_slot(s)
     comp_list = normalize_str_list(competition)
 
-    existing = load_active_session(s)
-    if existing and existing.attached:
+    if existing and existing.attached and existing.transport != "direct" and existing.kernel_session_id is None:
         if not force_new and existing.base_url:
             ping = probe_worker_ping(existing.base_url, existing.session_id)
             if ping:
@@ -409,6 +786,7 @@ def launch_worker(
                 return {
                     "slot": s,
                     "attached": True,
+                    "transport": existing.transport or "attached",
                     "reused_existing": True,
                     "session_id": existing.session_id,
                     "kernel_ref": existing.kernel_ref,
@@ -422,6 +800,11 @@ def launch_worker(
             "to detach first or choose another slot (e.g. slot='2')."
         )
 
+    if norm_transport == "tailscale" and not settings.ts_authkey:
+        raise ValueError(
+            "Transport 'tailscale' requires TS_AUTHKEY to be configured in settings/environment."
+        )
+
     api = get_kaggle_api(settings)
 
     session_id = ""
@@ -429,6 +812,7 @@ def launch_worker(
     version_number: int | None = None
     created_at = time.time()
     resumed_provisioning = False
+    effective_zero_secret = bool(zero_secret)
 
     if existing and existing.mode == "live" and not force_new:
         if existing.base_url:
@@ -443,10 +827,12 @@ def launch_worker(
                 return {
                     "slot": s,
                     "reused_existing": True,
+                    "transport": existing.transport or norm_transport,
                     "session_id": existing.session_id,
                     "kernel_ref": existing.kernel_ref,
                     "accelerator": existing.accelerator,
-                    "endpoint": existing.base_url,
+                    "spec_hash": existing.spec_hash,
+                    "endpoint": redact_proxy_url(existing.base_url),
                     "uptime_sec": ping.get("uptime_sec"),
                 }
         elif existing.worker_token and (time.time() - existing.created_at) < 900:
@@ -458,6 +844,10 @@ def launch_worker(
                 version_number = existing.version_number
                 created_at = existing.created_at
                 resumed_provisioning = True
+                if existing.transport in {"cloudflare", "tailscale", "iroh"}:
+                    norm_transport = existing.transport
+                if not existing.state_dataset_ref:
+                    effective_zero_secret = True
                 _emit_progress(
                     progress_cb,
                     20.0,
@@ -465,22 +855,18 @@ def launch_worker(
                     f"[slot={s}] Resuming wait for provisioning kernel {kernel_ref} ({kinfo['status']})",
                 )
 
-    if not resumed_provisioning:
-        _emit_progress(
-            progress_cb,
-            5.0,
-            100.0,
-            f"[slot={s}] Ensuring handshake dataset & pushing {kernel_ref} ({acc_spec.label})",
-        )
-        ensure_state_dataset(api, settings, slot=s)
+    if not resumed_provisioning and existing and existing.kernel_session_id is not None:
+        with contextlib.suppress(Exception):
+            _cancel_kernel_session_api(api, existing.kernel_session_id)
 
-        session_id = secrets.token_hex(12)
-        worker_token = secrets.token_hex(32)
-        created_at = time.time()
+    def _push_bootstrap_once(cur_session_id: str, cur_worker_token: str, cur_created_at: float) -> int | None:
+        if not effective_zero_secret:
+            ensure_state_dataset(api, settings, slot=s)
+
         bundle_dir = build_bootstrap_bundle(
             settings=settings,
-            session_id=session_id,
-            worker_token=worker_token,
+            session_id=cur_session_id,
+            worker_token=cur_worker_token,
             gpu=gpu,
             idle_timeout_min=idle_timeout_min,
             mount_datasets=mount_datasets,
@@ -489,46 +875,67 @@ def launch_worker(
             accelerator=accelerator,
             competition=comp_list,
             mount_models=mount_models,
+            transport=norm_transport,
+            zero_secret=effective_zero_secret,
         )
         try:
             record_local_activity(
                 s,
                 "mcp",
                 "boot_start",
-                f"Provisioning slot '{s}' ({acc_spec.label}) -> {kernel_ref}",
+                f"Provisioning slot '{s}' ({acc_spec.label}, transport={norm_transport}) -> {kernel_ref}",
             )
             with protect_stdout():
                 push_resp = api.kernels_push(
                     str(bundle_dir),
                     acc=acc_spec.machine_shape,
                 )
-            version_number = validate_push_response(push_resp)
+            ver = validate_push_response(push_resp)
         finally:
             # Never leave rendered bootstrap_worker.py containing credentials on local disk
             shutil.rmtree(bundle_dir, ignore_errors=True)
 
         # Persist worker_token immediately after push so SSH drops or 60s MCP timeouts never orphan the VM
         provisioning_sess = ActiveSession(
-            session_id=session_id,
-            worker_token=worker_token,
+            session_id=cur_session_id,
+            worker_token=cur_worker_token,
             kernel_ref=kernel_ref,
-            state_dataset_ref=state_ds_ref,
-            created_at=created_at,
+            state_dataset_ref="" if effective_zero_secret else state_ds_ref,
+            created_at=cur_created_at,
             idle_timeout_min=idle_timeout_min,
             slot=s,
             mode="live",
             accelerator=acc_spec.label,
-            version_number=version_number,
+            version_number=ver,
             competition=",".join(comp_list),
             enable_internet=True,
             status="provisioning",
+            transport=norm_transport,
+            spec_hash=spec_hash,
         )
         save_active_session(provisioning_sess, slot=s)
+        return ver
+
+    if not resumed_provisioning:
+        _emit_progress(
+            progress_cb,
+            5.0,
+            100.0,
+            (
+                f"[slot={s}] Pushing {kernel_ref} ({acc_spec.label}, transport={norm_transport}, zero-secret)"
+                if effective_zero_secret
+                else f"[slot={s}] Ensuring handshake dataset & pushing {kernel_ref} ({acc_spec.label})"
+            ),
+        )
+        session_id = secrets.token_hex(12)
+        worker_token = secrets.token_hex(32)
+        created_at = time.time()
+        version_number = _push_bootstrap_once(session_id, worker_token, created_at)
         _emit_progress(
             progress_cb,
             15.0,
             100.0,
-            f"[slot={s}] Pushed {kernel_ref} v{version_number}; waiting for Kaggle VM tunnel",
+            f"[slot={s}] Pushed {kernel_ref} v{version_number}; waiting for Kaggle VM ({norm_transport})",
         )
 
     total_wait = max(30, int(wait_ready_sec))
@@ -536,11 +943,17 @@ def launch_worker(
     deadline = wait_start + total_wait
     last_kstatus = "PUSHED"
 
+    max_queue_retries = _clamp_queue_retries(queue_retries)
+    queue_timeout = max(0, int(queue_timeout_sec or 0))
+    queued_since: float | None = None
+    queue_retries_used = 0
+
     while time.monotonic() < deadline:
         time.sleep(6.0)
         kinfo = get_kernel_status(api, kernel_ref)
         last_kstatus = kinfo["status"]
-        elapsed = max(0.0, time.monotonic() - wait_start)
+        now_mono = time.monotonic()
+        elapsed = max(0.0, now_mono - wait_start)
         pct = min(95.0, round(20.0 + 75.0 * (elapsed / total_wait), 1))
         _emit_progress(
             progress_cb,
@@ -563,13 +976,147 @@ def launch_worker(
                 f"{kinfo.get('failure_message') or 'check Kaggle logs (note: some competition GPUs force enable_internet=false; use kaggle_batch_run for offline GPUs)'}"
             )
 
-        rstate = fetch_remote_state(api, settings, slot=s)
+        # Smart Queue Watchdog (Issue #1): auto-cancel & re-push strictly QUEUED ephemeral kernels
+        if last_kstatus == "QUEUED":
+            if queued_since is None:
+                queued_since = now_mono
+            queued_elapsed = now_mono - queued_since
+            if (
+                queue_timeout > 0
+                and max_queue_retries > 0
+                and queue_retries_used < max_queue_retries
+                and queued_elapsed >= queue_timeout
+                and settings.is_ephemeral_managed_kernel(base_kref)
+            ):
+                # Re-confirm kernel is STILL strictly QUEUED right before deleting to prevent racing RUNNING
+                recheck = get_kernel_status(api, kernel_ref)
+                if recheck["status"] == "QUEUED":
+                    queue_retries_used += 1
+                    _emit_progress(
+                        progress_cb,
+                        min(90.0, pct),
+                        100.0,
+                        (
+                            f"[slot={s}] Kernel stuck QUEUED for {int(queued_elapsed)}s; "
+                            f"cancelling & re-pushing (retry {queue_retries_used}/{max_queue_retries})"
+                        ),
+                    )
+                    record_local_activity(
+                        s,
+                        "mcp",
+                        "queue_retry",
+                        f"Cancelled stuck QUEUED {base_kref} after {int(queued_elapsed)}s (retry {queue_retries_used}/{max_queue_retries})",
+                    )
+                    with protect_stdout():
+                        api.kernels_delete(base_kref, no_confirm=True)
+                    backoff = min(15.0, 2.0 * (2 ** (queue_retries_used - 1))) + random.uniform(0.25, 1.25)
+                    time.sleep(backoff)
+                    session_id = secrets.token_hex(12)
+                    worker_token = secrets.token_hex(32)
+                    created_at = time.time()
+                    resumed_provisioning = False
+                    version_number = _push_bootstrap_once(session_id, worker_token, created_at)
+                    queued_since = None
+                    wait_start = time.monotonic()
+                    deadline = wait_start + total_wait
+                    continue
+                last_kstatus = recheck["status"]
+                queued_since = None
+        else:
+            queued_since = None
+
+        rstate: dict[str, Any] | None = None
+        if effective_zero_secret:
+            rstate = _fetch_sealed_handshake_from_sse(
+                api,
+                kernel_ref,
+                version_number,
+                worker_token,
+                session_id,
+            )
+        else:
+            rstate = fetch_remote_state(api, settings, slot=s)
+            if (not rstate or rstate.get("session_id") != session_id) and norm_transport == "iroh":
+                rstate = _fetch_sealed_handshake_from_sse(
+                    api,
+                    kernel_ref,
+                    version_number,
+                    worker_token,
+                    session_id,
+                )
+
         if not rstate or rstate.get("session_id") != session_id:
             continue
 
+        if norm_transport == "iroh":
+            iroh_ticket = str(rstate.get("iroh_ticket") or "").strip()
+            if not iroh_ticket:
+                continue
+            from . import p2p
+
+            handle = p2p.start_local_iroh_forward(iroh_ticket, local_port=0)
+            ping = probe_worker_ping(handle.base_url, session_id)
+            if not ping:
+                handle.stop()
+                continue
+            p2p.register_iroh_forward(s, handle)
+            active = ActiveSession(
+                session_id=session_id,
+                worker_token=worker_token,
+                kernel_ref=kernel_ref,
+                state_dataset_ref="" if effective_zero_secret else state_ds_ref,
+                tunnel_url=handle.base_url,
+                ts_url="",
+                created_at=created_at,
+                idle_timeout_min=idle_timeout_min,
+                slot=s,
+                mode="live",
+                accelerator=acc_spec.label,
+                version_number=version_number,
+                competition=",".join(comp_list),
+                enable_internet=True,
+                status="ready",
+                transport="iroh",
+                spec_hash=spec_hash,
+            )
+            save_active_session(active, slot=s)
+            record_local_activity(
+                s,
+                "mcp",
+                "boot_ready",
+                f"Slot '{s}' LIVE via iroh ({acc_spec.label})",
+                detail=active.base_url,
+            )
+            _emit_progress(
+                progress_cb,
+                100.0,
+                100.0,
+                f"[slot={s}] Worker LIVE via iroh ({acc_spec.label})",
+            )
+            return {
+                "slot": s,
+                "transport": "iroh",
+                "zero_secret": effective_zero_secret,
+                "reused_existing": resumed_provisioning,
+                "session_id": session_id,
+                "kernel_ref": kernel_ref,
+                "version_number": version_number,
+                "accelerator": acc_spec.label,
+                "spec_hash": spec_hash,
+                "kernel_status": last_kstatus,
+                "endpoint": active.base_url,
+                "gpus": rstate.get("gpus", []),
+                "max_session_hours": round(acc_spec.max_lifetime_sec / 3600, 2),
+                "idle_timeout_min": idle_timeout_min,
+                "queue_retries_used": queue_retries_used,
+            }
+
         ts_url = (rstate.get("ts_url") or "").strip()
         tunnel_url = (rstate.get("tunnel_url") or "").strip()
-        candidate_urls = [u for u in (ts_url, tunnel_url) if u]
+        if norm_transport == "tailscale":
+            candidate_urls = [u for u in (ts_url,) if u]
+        else:
+            candidate_urls = [u for u in (ts_url, tunnel_url) if u]
 
         for url in candidate_urls:
             ping = probe_worker_ping(url, session_id)
@@ -578,7 +1125,7 @@ def launch_worker(
                     session_id=session_id,
                     worker_token=worker_token,
                     kernel_ref=kernel_ref,
-                    state_dataset_ref=state_ds_ref,
+                    state_dataset_ref="" if effective_zero_secret else state_ds_ref,
                     tunnel_url=tunnel_url,
                     ts_url=ts_url if url == ts_url else "",
                     created_at=created_at,
@@ -590,6 +1137,8 @@ def launch_worker(
                     competition=",".join(comp_list),
                     enable_internet=True,
                     status="ready",
+                    transport=norm_transport,
+                    spec_hash=spec_hash,
                 )
                 save_active_session(active, slot=s)
                 record_local_activity(
@@ -607,27 +1156,35 @@ def launch_worker(
                 )
                 return {
                     "slot": s,
+                    "transport": norm_transport,
+                    "zero_secret": effective_zero_secret,
                     "reused_existing": resumed_provisioning,
                     "session_id": session_id,
                     "kernel_ref": kernel_ref,
                     "version_number": version_number,
                     "accelerator": acc_spec.label,
+                    "spec_hash": spec_hash,
                     "kernel_status": last_kstatus,
                     "endpoint": active.base_url,
                     "gpus": rstate.get("gpus", []),
                     "max_session_hours": round(acc_spec.max_lifetime_sec / 3600, 2),
                     "idle_timeout_min": idle_timeout_min,
+                    "queue_retries_used": queue_retries_used,
                 }
 
     return {
         "slot": s,
+        "transport": norm_transport,
+        "zero_secret": effective_zero_secret,
         "reused_existing": resumed_provisioning,
         "ready": False,
         "session_id": session_id,
         "kernel_ref": kernel_ref,
         "version_number": version_number,
         "accelerator": acc_spec.label,
+        "spec_hash": spec_hash,
         "kernel_status": last_kstatus,
+        "queue_retries_used": queue_retries_used,
         "message": (
             f"Kernel ({kernel_ref}) đã push (status={last_kstatus}) nhưng chưa nhận được tunnel sau {wait_ready_sec}s "
             "(đang xếp hàng cấp phát phần cứng). Gọi kaggle_status hoặc kaggle_up lại sau ít giây để tự kết nối tiếp."
@@ -640,14 +1197,31 @@ def launch_workers_multi(
     slots: list[str],
     *,
     progress_cb: Callable[[float, float | None, str], None] | None = None,
+    transport: str = "auto",
+    queue_timeout_sec: int = 0,
+    queue_retries: int = 0,
+    spec_hash: str = "",
+    zero_secret: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Launch multiple Kaggle worker slots concurrently (e.g. slots=['1', '2'] for 2 parallel GPU VMs)."""
     norm_slots = [normalize_slot(s) for s in slots]
+    call_kwargs = dict(kwargs)
+    if transport != "auto":
+        call_kwargs["transport"] = transport
+    if queue_timeout_sec:
+        call_kwargs["queue_timeout_sec"] = queue_timeout_sec
+    if queue_retries:
+        call_kwargs["queue_retries"] = queue_retries
+    if spec_hash:
+        call_kwargs["spec_hash"] = spec_hash
+    if zero_secret:
+        call_kwargs["zero_secret"] = zero_secret
+
     if len(norm_slots) == 1:
         if progress_cb is not None:
-            return launch_worker(settings, slot=norm_slots[0], progress_cb=progress_cb, **kwargs)
-        return launch_worker(settings, slot=norm_slots[0], **kwargs)
+            return launch_worker(settings, slot=norm_slots[0], progress_cb=progress_cb, **call_kwargs)
+        return launch_worker(settings, slot=norm_slots[0], **call_kwargs)
 
     results: dict[str, Any] = {}
     errors: dict[str, str] = {}
@@ -669,8 +1243,8 @@ def launch_workers_multi(
     def _run_one(target_slot: str) -> tuple[str, dict[str, Any]]:
         slot_cb = _slot_progress_cb(target_slot)
         if slot_cb is not None:
-            return target_slot, launch_worker(settings, slot=target_slot, progress_cb=slot_cb, **kwargs)
-        return target_slot, launch_worker(settings, slot=target_slot, **kwargs)
+            return target_slot, launch_worker(settings, slot=target_slot, progress_cb=slot_cb, **call_kwargs)
+        return target_slot, launch_worker(settings, slot=target_slot, **call_kwargs)
 
     with ThreadPoolExecutor(max_workers=min(4, len(norm_slots))) as pool:
         futures = {pool.submit(_run_one, s): s for s in norm_slots}
@@ -679,7 +1253,7 @@ def launch_workers_multi(
                 _, res = fut.result()
                 results[s] = res
             except Exception as exc:
-                errors[s] = f"{type(exc).__name__}: {exc}"
+                errors[s] = f"{type(exc).__name__}: {redact_proxy_url(str(exc))}"
 
     return {
         "multi_slot": True,
@@ -703,7 +1277,7 @@ def pull_kernel_outputs(
 ) -> list[str]:
     s = normalize_slot(slot)
     sess = load_active_session(s)
-    if not kernel_ref and sess and sess.attached:
+    if not kernel_ref and sess and (sess.attached or sess.transport == "direct"):
         raise RuntimeError(
             f"Slot '{s}' is attached to an interactive Kaggle Notebook; "
             "use fs_sync(direction='pull') instead of Kaggle kernel output pull."
@@ -739,6 +1313,7 @@ def shutdown_slot(
 ) -> dict[str, Any]:
     """Verified 3-tier shutdown preventing silent GPU quota leaks when tunnel is down or mode=='batch'."""
     from .client import WorkerClient
+    from .p2p import stop_iroh_forward
 
     s = normalize_slot(slot)
     sess = load_active_session(s)
@@ -750,6 +1325,62 @@ def shutdown_slot(
         "stopped": False,
         "shutdown_sent": False,
     }
+
+    # Direct interactive kernel sessions: cancel via kagglesdk cancel_kernel_session (NEVER delete kernel!)
+    if sess is not None and sess.kernel_session_id is not None:
+        ksid = int(sess.kernel_session_id)
+        out["transport"] = sess.transport or "direct"
+        out["kernel_session_id"] = ksid
+        try:
+            client = WorkerClient(settings, slot=s, caller=caller)
+            out["worker_response"] = client.shutdown()
+            out["shutdown_sent"] = True
+        except Exception as exc:
+            out["shutdown_note"] = redact_proxy_url(str(exc))
+
+        if pull_outputs:
+            out["pull_outputs_note"] = (
+                "Skipped Kaggle kernel output pull for direct interactive session; "
+                "use fs_sync(direction='pull') before shutting down."
+            )
+
+        cancelled = False
+        cancel_err_msg = ""
+        try:
+            api = get_kaggle_api(settings)
+            _cancel_kernel_session_api(api, ksid)
+            cancelled = True
+            out["session_cancelled"] = True
+        except Exception as exc:
+            cancel_err_msg = redact_proxy_url(str(exc))
+            out["cancel_error"] = cancel_err_msg
+            low = cancel_err_msg.lower()
+            if "404" in low or "not found" in low or "already" in low:
+                cancelled = True
+
+        if cancelled or force:
+            clear_active_session(s)
+            out["stopped"] = True
+            if not cancelled:
+                out["forced_clear"] = True
+                action_msg = (
+                    f"Force-cleared direct kernel session {ksid} for slot '{s}' ({base_kref}) "
+                    "after Kaggle API cancel failure"
+                )
+            else:
+                action_msg = f"Cancelled direct kernel session {ksid} for slot '{s}' ({base_kref})"
+            record_local_activity(s, caller, "shutdown", action_msg)
+            return out
+
+        sess.status = "unreachable"
+        save_active_session(sess, slot=s)
+        out["session_kept"] = True
+        out["warning"] = (
+            f"Direct kernel session {ksid} could not be cancelled via Kaggle API ({cancel_err_msg}). "
+            "Session kept in sessions.json to prevent hidden GPU quota drain "
+            "(retry `kaggle_down` or pass force=True)."
+        )
+        return out
 
     # Attached interactive Kaggle notebooks: detach only (NEVER delete user's Kaggle kernel!)
     if sess is not None and sess.attached:
@@ -790,9 +1421,10 @@ def shutdown_slot(
             out["shutdown_sent"] = True
             out["stopped"] = True
         except Exception as exc:
-            out["shutdown_note"] = str(exc)
+            out["shutdown_note"] = redact_proxy_url(str(exc))
 
     if out["shutdown_sent"]:
+        stop_iroh_forward(s)
         if pull_outputs:
             out["pulled_files"] = pull_kernel_outputs(
                 settings,
@@ -812,6 +1444,7 @@ def shutdown_slot(
     out["kaggle_api_status"] = kstatus
 
     if kstatus in TERMINAL_KERNEL_STATUSES or kstatus == "NOT_CREATED_YET":
+        stop_iroh_forward(s)
         out["stopped"] = True
         if pull_outputs and kstatus == "COMPLETE":
             out["pulled_files"] = pull_kernel_outputs(settings, dest, slot=s, kernel_ref=base_kref)
@@ -827,6 +1460,7 @@ def shutdown_slot(
         try:
             with protect_stdout():
                 api.kernels_delete(base_kref, no_confirm=True)
+            stop_iroh_forward(s)
             out["stopped"] = True
             out["hard_cancelled"] = True
             clear_active_session(s)
