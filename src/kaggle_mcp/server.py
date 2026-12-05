@@ -254,6 +254,8 @@ def _parse_forward_spec(spec: str, default_bind: str = "127.0.0.1") -> tuple[str
             raise ValueError(f"Invalid forward spec {spec!r}. Use '<port>' or '<local>:<remote>'.")
 
     bind_clean = bind_host.strip().lower()
+    if bind_clean.startswith("[") and bind_clean.endswith("]"):
+        bind_clean = bind_clean[1:-1].strip()
     if bind_clean not in _LOOPBACK_BIND_HOSTS:
         raise ValueError(
             f"Refused non-loopback bind host {bind_host!r}. "
@@ -1006,38 +1008,31 @@ def kaggle_submit(
             with tempfile.TemporaryDirectory(prefix="kgsh_submit_") as tmp_dir:
                 tmp_root = Path(tmp_dir).resolve()
                 pull_res = client.fs_pull(remote_path=file_path, local_path=str(tmp_root))
-                candidate: Path | None = None
+                extracted_count = pull_res.get("extracted_count") if isinstance(pull_res, dict) else None
                 sample_files = pull_res.get("sample_files") if isinstance(pull_res, dict) else None
-                if isinstance(sample_files, list):
-                    for rel_name in sample_files:
-                        cand = tmp_root / str(rel_name)
-                        if cand.exists() and cand.is_file() and not cand.is_symlink():
-                            resolved = cand.resolve()
-                            if resolved.is_relative_to(tmp_root):
-                                candidate = resolved
-                                break
-                if candidate is None:
-                    by_name = tmp_root / Path(file_path).name
-                    if by_name.exists() and by_name.is_file() and not by_name.is_symlink():
-                        resolved = by_name.resolve()
-                        if resolved.is_relative_to(tmp_root):
-                            candidate = resolved
-                if candidate is None:
-                    found = [
-                        p.resolve()
-                        for p in tmp_root.rglob("*")
-                        if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(tmp_root)
-                    ]
-                    if len(found) == 1:
-                        candidate = found[0]
-                    elif len(found) > 1:
-                        raise ValueError(
-                            f"Remote path '{file_path}' downloaded {len(found)} files; specify a single CSV file path."
-                        )
-                if candidate is None:
+                found = [
+                    p.resolve()
+                    for p in sorted(tmp_root.rglob("*"))
+                    if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(tmp_root)
+                ]
+                if (
+                    len(found) > 1
+                    or (isinstance(extracted_count, int) and extracted_count > 1)
+                    or (isinstance(sample_files, list) and len(sample_files) > 1)
+                ):
+                    count = max(
+                        len(found),
+                        int(extracted_count) if isinstance(extracted_count, int) else 0,
+                        len(sample_files) if isinstance(sample_files, list) else 0,
+                    )
+                    raise ValueError(
+                        f"Remote path '{file_path}' downloaded {count} files; specify a single CSV file path."
+                    )
+                if len(found) != 1:
                     raise FileNotFoundError(
                         f"Could not locate downloaded submission CSV for remote path '{file_path}'."
                     )
+                candidate = found[0]
                 res = submit_competition_file(
                     settings=settings,
                     competition=competition,

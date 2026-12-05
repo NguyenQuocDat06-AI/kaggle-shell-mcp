@@ -283,6 +283,24 @@ def test_mcp_kaggle_submit_from_remote_pulls_validates_and_blocks_secrets(
         )
     assert len(submitted) == 1
 
+    # Remote directory returning multiple CSVs MUST raise ValueError without calling competition_submit
+    def _fake_pull_multi(self: WorkerClient, remote_path: str, local_path: str) -> dict[str, Any]:
+        dest = Path(local_path)
+        (dest / "a.csv").write_text("id,pred\n1,0.5\n", encoding="utf-8")
+        (dest / "b.csv").write_text("id,pred\n1,0.6\n", encoding="utf-8")
+        return {"ok": True, "extracted_count": 2, "sample_files": ["a.csv", "b.csv"]}
+
+    monkeypatch.setattr(WorkerClient, "fs_pull", _fake_pull_multi)
+    with pytest.raises(ValueError, match="single CSV file"):
+        server.kaggle_submit(
+            competition="titanic",
+            file_path="/kaggle/working/preds",
+            message="dir accident",
+            from_remote=True,
+            slot="1",
+        )
+    assert len(submitted) == 1
+
 
 # ---------------------------------------------------------------------------
 # 2. New & Upgraded MCP Tools (`fs_inspect`, `fs_sync`, `kaggle_hub`, `kaggle_up`)
@@ -802,10 +820,12 @@ def test_cli_v12_wiring_run_watch_forward_gc_clean_and_up(
     server._run_cli(["forward", "6006"])
     server._run_cli(["forward", "8080:6006", "-s", "2", "--bind", "localhost"])
     server._run_cli(["forward", "[::1]:9000:7860"])
+    server._run_cli(["forward", "6006", "--bind", "[::1]"])
     assert fwd_calls == [
         {"local_port": 6006, "remote_port": 6006, "slot": "1", "bind_host": "127.0.0.1"},
         {"local_port": 8080, "remote_port": 6006, "slot": "2", "bind_host": "localhost"},
         {"local_port": 9000, "remote_port": 7860, "slot": "1", "bind_host": "::1"},
+        {"local_port": 6006, "remote_port": 6006, "slot": "1", "bind_host": "::1"},
     ]
 
     with pytest.raises(ValueError, match="non-loopback"):
