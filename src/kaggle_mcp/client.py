@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import os
 import re
+import shlex
 import ssl
 import tempfile
 import threading
@@ -1421,32 +1422,33 @@ class WorkerClient:
 
             old_b64 = base64.b64encode(old_text.encode("utf-8")).decode("ascii")
             new_b64 = base64.b64encode(new_text.encode("utf-8")).decode("ascii")
-            py = (
-                "python3 -c \"import base64,difflib,hashlib,hmac,json,os,pathlib,sys,uuid; "
-                f"raw_p=pathlib.Path({remote_path!r}); "
-                "assert not raw_p.is_symlink(), 'Refused symlink target'; "
-                "p=raw_p.resolve(); "
-                f"assert {self._is_writable_sandbox_expr('p')}, 'Refused unsafe path'; "
-                "raw=p.read_bytes(); "
-                "assert len(raw)<=10485760, 'File exceeds 10 MiB patch limit'; "
-                "old_sha=hashlib.sha256(raw).hexdigest(); "
+            py_code = (
+                "import base64,difflib,hashlib,hmac,json,os,pathlib,sys,uuid\n"
+                f"raw_p=pathlib.Path({remote_path!r})\n"
+                "assert not raw_p.is_symlink(), 'Refused symlink target'\n"
+                "p=raw_p.resolve()\n"
+                f"assert {self._is_writable_sandbox_expr('p')}, 'Refused unsafe path'\n"
+                "raw=p.read_bytes()\n"
+                "assert len(raw)<=10485760, 'File exceeds 10 MiB patch limit'\n"
+                "old_sha=hashlib.sha256(raw).hexdigest()\n"
                 f"exp={exp_sha!r}\n"
                 "if not hmac.compare_digest(old_sha, exp):\n"
                 " print(json.dumps({'conflict':True,'current_sha256':old_sha})); sys.exit(9)\n"
-                "txt=raw.decode('utf-8'); "
-                f"old_s=base64.b64decode({old_b64!r}).decode('utf-8'); "
-                f"new_s=base64.b64decode({new_b64!r}).decode('utf-8'); "
-                f"rall={bool(replace_all)!r}; cnt=txt.count(old_s)\n"
+                "txt=raw.decode('utf-8')\n"
+                f"old_s=base64.b64decode({old_b64!r}).decode('utf-8')\n"
+                f"new_s=base64.b64decode({new_b64!r}).decode('utf-8')\n"
+                f"rall={bool(replace_all)!r}\n"
+                "cnt=txt.count(old_s)\n"
                 "if cnt==0: sys.stderr.write('old_text not found'); sys.exit(2)\n"
                 "if cnt>1 and not rall: sys.stderr.write(f'old_text matched {cnt} times'); sys.exit(3)\n"
-                "upd=txt.replace(old_s,new_s) if rall else txt.replace(old_s,new_s,1); "
-                "upd_b=upd.encode('utf-8'); new_sha=hashlib.sha256(upd_b).hexdigest(); "
-                "tmp=p.parent/f'.{p.name}.{uuid.uuid4().hex[:8]}.tmp'; "
-                "tmp.write_bytes(upd_b); os.replace(tmp,p); "
-                "diff=''.join(difflib.unified_diff(txt.splitlines(True),upd.splitlines(True),fromfile=f'a/{p.name}',tofile=f'b/{p.name}',n=2))[:4000]; "
-                "print(json.dumps({'ok':True,'path':str(p),'old_sha256':old_sha,'new_sha256':new_sha,'replacements':cnt if rall else 1,'diff_preview':diff}))\""
+                "upd=txt.replace(old_s,new_s) if rall else txt.replace(old_s,new_s,1)\n"
+                "upd_b=upd.encode('utf-8'); new_sha=hashlib.sha256(upd_b).hexdigest()\n"
+                "tmp=p.parent/f'.{p.name}.{uuid.uuid4().hex[:8]}.tmp'\n"
+                "tmp.write_bytes(upd_b); os.replace(tmp,p)\n"
+                "diff=''.join(difflib.unified_diff(txt.splitlines(True),upd.splitlines(True),fromfile=f'a/{p.name}',tofile=f'b/{p.name}',n=2))[:4000]\n"
+                "print(json.dumps({'ok':True,'path':str(p),'old_sha256':old_sha,'new_sha256':new_sha,'replacements':cnt if rall else 1,'diff_preview':diff}))\n"
             )
-            res = self.term_exec(py, timeout_sec=30.0)
+            res = self.term_exec(f"python3 -c {shlex.quote(py_code)}", timeout_sec=30.0)
             ec = int(res.get("exit_code", 1))
             out = res.get("output", "")
             if ec == 9:
@@ -1486,11 +1488,12 @@ class WorkerClient:
                 raise
             import json as _json
 
-            py = (
-                "python3 -c \"import hashlib,json,os,pathlib,stat,time; "
-                f"root=pathlib.Path({remote_path!r}).resolve(); "
-                f"mx={int(max_entries)}; dl=time.monotonic()+{float(max_sec)!r}; "
-                "skip={'.git','__pycache__','.venv','venv','node_modules','.mypy_cache','.pytest_cache','.ruff_cache'}; "
+            py_code = (
+                "import hashlib,json,os,pathlib,stat,time\n"
+                f"root=pathlib.Path({remote_path!r}).resolve()\n"
+                f"mx={int(max_entries)}\n"
+                f"dl=time.monotonic()+{float(max_sec)!r}\n"
+                "skip={'.git','__pycache__','.venv','venv','node_modules','.mypy_cache','.pytest_cache','.ruff_cache'}\n"
                 "files={}; trunc=False; hashed=0\n"
                 "if root.is_dir():\n"
                 " for dp,dns,fns in os.walk(root,followlinks=False):\n"
@@ -1511,9 +1514,12 @@ class WorkerClient:
                 "    files[fp.relative_to(root).as_posix()]={'size':st.st_size,'mtime':round(st.st_mtime,3),'sha256':sha}\n"
                 "   except OSError: continue\n"
                 "  if trunc: break\n"
-                "print(json.dumps({'root':str(root),'files':files,'truncated':trunc}))\""
+                "print(json.dumps({'root':str(root),'files':files,'truncated':trunc}))\n"
             )
-            out = self.term_exec(py, timeout_sec=max(20.0, float(max_sec) + 15.0)).get("output", "")
+            out = self.term_exec(
+                f"python3 -c {shlex.quote(py_code)}",
+                timeout_sec=max(20.0, float(max_sec) + 15.0),
+            ).get("output", "")
             for line in reversed(out.splitlines()):
                 try:
                     return dict(_json.loads(line))
@@ -1546,20 +1552,20 @@ class WorkerClient:
                 raise
             import json as _json
 
-            py = (
-                "python3 -c \"import hashlib,json,pathlib; "
-                f"fp=pathlib.Path({remote_path!r}).resolve(); "
-                "assert not str(fp).startswith('/tmp/kaggle_mcp_runtime'), 'Protected path'; "
-                "raw=fp.read_bytes(); sha=hashlib.sha256(raw).hexdigest(); "
-                "lines=raw.decode('utf-8','replace').splitlines(); total=len(lines); "
-                f"s={s_line}; e=min({e_line}, total) if total else 0; "
-                "sel=lines[s-1:e] if total and s<=total else []; "
-                "content='\\n'.join(sel); trunc=len(content)>262144 or (e<total and total>0); "
-                "content=content[:262144]; "
+            py_code = (
+                "import hashlib,json,pathlib\n"
+                f"fp=pathlib.Path({remote_path!r}).resolve()\n"
+                "assert not str(fp).startswith('/tmp/kaggle_mcp_runtime'), 'Protected path'\n"
+                "raw=fp.read_bytes(); sha=hashlib.sha256(raw).hexdigest()\n"
+                "lines=raw.decode('utf-8','replace').splitlines(); total=len(lines)\n"
+                f"s={s_line}; e=min({e_line}, total) if total else 0\n"
+                "sel=lines[s-1:e] if total and s<=total else []\n"
+                "content='\\n'.join(sel); trunc=len(content)>262144 or (e<total and total>0)\n"
+                "content=content[:262144]\n"
                 "print(json.dumps({'path':str(fp),'content':content,'sha256':sha,'total_lines':total,"
-                "'start_line':s,'end_line':e if sel else 0,'truncated':trunc}))\""
+                "'start_line':s,'end_line':e if sel else 0,'truncated':trunc}))\n"
             )
-            res = self.term_exec(py, timeout_sec=20.0)
+            res = self.term_exec(f"python3 -c {shlex.quote(py_code)}", timeout_sec=20.0)
             if int(res.get("exit_code", 1)) != 0:
                 raise RuntimeError(f"Remote read_lines failed: {res.get('output', '')}") from None
             for line in reversed(res.get("output", "").splitlines()):
@@ -1587,19 +1593,24 @@ class WorkerClient:
             ord(c) < 0x20 or ord(c) == 0x7F for c in clean_url
         ):
             raise ValueError("Refused presigned URL containing backslash, control characters, or whitespace.")
-        parsed = urllib.parse.urlsplit(clean_url)
+        try:
+            parsed = urllib.parse.urlsplit(clean_url)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("Refused malformed presigned URL.") from exc
         host = (parsed.hostname or "").lower().rstrip(".")
         valid_dns = bool(
             re.fullmatch(
-                r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*",
+                r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+",
                 host,
             )
         )
         if (
             parsed.scheme.lower() != "https"
+            or "@" in parsed.netloc
             or parsed.username is not None
             or parsed.password is not None
-            or parsed.port not in (None, 443)
+            or port not in (None, 443)
             or not valid_dns
             or not (host == "storage.googleapis.com" or host.endswith(".googleapis.com"))
         ):
@@ -1708,8 +1719,8 @@ class WorkerClient:
                 raise
             import json as _json
 
-            py = (
-                "python3 -c \"import json,os,pathlib,shutil; "
+            py_code = (
+                "import json,os,pathlib,shutil\n"
                 "c=pathlib.Path('/tmp/kgsh_cache'); freed=0; cnt=0\n"
                 "if c.is_dir() and not c.is_symlink():\n"
                 " for p in list(c.iterdir()):\n"
@@ -1724,9 +1735,9 @@ class WorkerClient:
                 "   try: freed+=p.lstat().st_size; p.unlink(missing_ok=True); cnt+=1\n"
                 "   except OSError: pass\n"
                 "for sub in ('pip','hf','torch'): (c/sub).mkdir(parents=True,exist_ok=True)\n"
-                "print(json.dumps({'ok':True,'freed_bytes':freed,'freed_mb':round(freed/1048576,2),'removed_entries':cnt,'cleaned_logs':0,'cache_dir':str(c)}))\""
+                "print(json.dumps({'ok':True,'freed_bytes':freed,'freed_mb':round(freed/1048576,2),'removed_entries':cnt,'cleaned_logs':0,'cache_dir':str(c)}))\n"
             )
-            res = self.term_exec(py, timeout_sec=30.0)
+            res = self.term_exec(f"python3 -c {shlex.quote(py_code)}", timeout_sec=30.0)
             if int(res.get("exit_code", 1)) != 0:
                 raise RuntimeError(f"Remote clean_cache failed: {res.get('output', '')}") from None
             for line in reversed(res.get("output", "").splitlines()):

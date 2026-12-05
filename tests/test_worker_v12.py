@@ -181,8 +181,12 @@ class _V12WorkerHarness:
             "build_remote_manifest",
             "clean_worker_cache",
             "_NAT64_PREFIX",
+            "_NAT64_LOCAL_PREFIX",
             "_CGNAT_PREFIX",
             "_DNS_HOST_RE",
+            "_NUMERIC_LABEL_RE",
+            "_BLOCKED_EXACT_HOSTS",
+            "_BLOCKED_HOST_SUFFIXES",
             "_is_public_ip",
             "_resolve_and_pin_https_url",
             "_PinnedHTTPSConnection",
@@ -668,7 +672,14 @@ def test_gcs_put_streams_via_pinned_ip_blocks_ssrf_and_redacts_url(
             "https://storage.googleapis.com@evil.com/upload",
             "https://evil.com\\@storage.googleapis.com/upload",
             "https://storage.googleapis.com:8443/upload",
+            "https://storage.googleapis.com:abc/upload?sig=SECRET_BAD_PORT",
+            "https://[bad/upload?sig=SECRET_BRACKET",
             "https://169.254.169.254/latest/meta-data",
+            "https://metadata/computeMetadata/v1/",
+            "https://metadata.goog/computeMetadata/v1/",
+            "https://2130706433/upload",
+            "https://0x7f000001/upload",
+            "https://0177.0.0.1/upload",
             "https://storage.googleapis.com/a\r\nX-Injected: 1",
         ]
         for bad_url in ssrf_urls:
@@ -678,6 +689,34 @@ def test_gcs_put_streams_via_pinned_ip_blocks_ssrf_and_redacts_url(
                 headers=harness.auth_headers(),
             )
             assert r_bad.status_code == 403, f"Expected 403 for {bad_url}, got {r_bad.status_code}"
+            assert "SECRET_BAD_PORT" not in r_bad.text
+            assert "SECRET_BRACKET" not in r_bad.text
+
+        # Direct _resolve_and_pin_https_url & _is_public_ip checks (webhook mode, no allowed_host_check)
+        resolve_pin = harness.ns["_resolve_and_pin_https_url"]
+        for bad_wh in (
+            "https://metadata/computeMetadata/v1/",
+            "https://metadata.goog/computeMetadata/v1/",
+            "https://metadata.google.internal/v1/",
+            "https://instance-data/latest/",
+            "https://2130706433/hook",
+            "https://0x7f000001/hook",
+            "https://0177.0.0.1/hook",
+            "https://127.1/hook",
+            "https://foo.home.arpa/hook",
+            "https://foo.localdomain/hook",
+            "https://foo.arpa/hook",
+            "https://hooks.example.com:abc/hook",
+            "https://[bad/hook",
+        ):
+            with pytest.raises(PermissionError):
+                resolve_pin(bad_wh)
+
+        is_pub = harness.ns["_is_public_ip"]
+        assert is_pub("64:ff9b:1::1") is False  # local NAT64
+        # Teredo 2001:0000:<server=10.0.0.1>:<flags>:<port>:<~client=8.8.8.8> -> private server IP
+        assert is_pub("2001:0000:0a00:0001:0000:0000:f7f7:f7f7") is False
+        assert is_pub("142.250.190.16") is True
 
         # DNS rebinding / non-public IP resolution matrix blocked (private, loopback, CGNAT, IPv6-mapped, NAT64)
         for bad_ip in (
@@ -688,6 +727,7 @@ def test_gcs_put_streams_via_pinned_ip_blocks_ssrf_and_redacts_url(
             "::1",
             "::ffff:127.0.0.1",
             "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
         ):
             monkeypatch.setattr(socket, "getaddrinfo", _make_dns(bad_ip))
             r_ip = httpx.post(

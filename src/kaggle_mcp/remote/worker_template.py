@@ -3131,9 +3131,29 @@ def clean_worker_cache(
 
 
 _NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_PREFIX = ipaddress.ip_network("64:ff9b:1::/48")
 _CGNAT_PREFIX = ipaddress.ip_network("100.64.0.0/10")
 _DNS_HOST_RE = re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)$")
+_BLOCKED_EXACT_HOSTS = frozenset(
+    {
+        "localhost",
+        "metadata",
+        "metadata.goog",
+        "metadata.google.internal",
+        "instance-data",
+    }
+)
+_BLOCKED_HOST_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".arpa",
+    ".home.arpa",
+    ".localdomain",
+    ".metadata.goog",
 )
 
 
@@ -3146,11 +3166,13 @@ def _is_public_ip(ip_str: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
             return _is_public_ip(str(ip.ipv4_mapped))
-        if ip in _NAT64_PREFIX:
+        if ip in _NAT64_PREFIX or ip in _NAT64_LOCAL_PREFIX:
             return False
         if ip.sixtofour is not None and not _is_public_ip(str(ip.sixtofour)):
             return False
-        if ip.teredo is not None and not _is_public_ip(str(ip.teredo[1])):
+        if ip.teredo is not None and (
+            not _is_public_ip(str(ip.teredo[0])) or not _is_public_ip(str(ip.teredo[1]))
+        ):
             return False
     elif isinstance(ip, ipaddress.IPv4Address):
         if ip in _CGNAT_PREFIX:
@@ -3181,23 +3203,30 @@ def _resolve_and_pin_https_url(
         ord(c) < 0x20 or ord(c) == 0x7F for c in clean
     ):
         raise PermissionError("URL contains forbidden whitespace, backslash, or control characters.")
-    parsed = urllib.parse.urlsplit(clean)
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+        port = parsed.port
+    except ValueError as exc:
+        raise PermissionError("Malformed HTTPS URL or invalid port.") from exc
     if parsed.scheme.lower() != "https":
         raise PermissionError("Only https:// URLs are permitted.")
-    if parsed.username is not None or parsed.password is not None:
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         raise PermissionError("URL credentials/userinfo are not permitted.")
-    if parsed.port not in (None, 443):
+    if port not in (None, 443):
         raise PermissionError("Only HTTPS port 443 is permitted.")
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host or not _DNS_HOST_RE.fullmatch(host):
-        raise PermissionError("Invalid HTTPS hostname.")
+        raise PermissionError("Invalid HTTPS hostname (must be a multi-label DNS name).")
+    labels = host.split(".")
+    if all(_NUMERIC_LABEL_RE.fullmatch(lbl) for lbl in labels) or _NUMERIC_LABEL_RE.fullmatch(labels[-1]):
+        raise PermissionError("Numeric/octal/hex IP-like hostnames are not permitted.")
     try:
         ipaddress.ip_address(host)
         raise PermissionError("Raw IP literal URLs are not permitted.")
     except ValueError:
         pass
-    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
-        raise PermissionError("Local/internal hostnames are not permitted.")
+    if host in _BLOCKED_EXACT_HOSTS or host.endswith(_BLOCKED_HOST_SUFFIXES):
+        raise PermissionError("Local/internal/metadata hostnames are not permitted.")
     if allowed_host_check is not None and not allowed_host_check(host):
         raise PermissionError(f"Hostname is not in allowed domain set: {host}")
 
@@ -3257,12 +3286,6 @@ def stream_file_to_gcs(
 ) -> dict:
     """Stream a sandbox file directly from disk to a verified presigned GCS URL (zero RAM buffer, no redirects)."""
     fp = _assert_strict_writable_file(raw_path)
-    if not fp.exists():
-        raise FileNotFoundError(f"Remote path not found: {fp}")
-    lst = os.lstat(fp)
-    if not stat.S_ISREG(lst.st_mode):
-        raise ValueError(f"Remote path is not a regular file: {fp}")
-    file_size = lst.st_size
 
     ct = str(content_type or "application/octet-stream").strip()
     if any(ch in ct for ch in ("\r", "\n", "\x00")):
@@ -3273,33 +3296,51 @@ def stream_file_to_gcs(
         allowed_host_check=_is_allowed_gcs_host,
     )
 
+    open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(fp, open_flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Remote path not found: {fp}") from exc
+    except OSError as exc:
+        if exc.errno == getattr(errno, "ELOOP", -1):
+            raise PermissionError(f"Refused to open symlink target: {fp}") from exc
+        raise
+
     hasher = hashlib.sha256()
     bytes_sent = 0
     conn_cls = globals().get("_PinnedHTTPSConnection", _PinnedHTTPSConnection)
-    conn = conn_cls(pinned_ip, host, port, timeout=max(5.0, min(300.0, float(timeout))))
-    try:
-        conn.putrequest("PUT", target, skip_host=True)
-        conn.putheader("Host", host)
-        conn.putheader("Content-Length", str(file_size))
-        conn.putheader("Content-Type", ct)
-        conn.putheader("Connection", "close")
-        conn.endheaders()
-        with open(fp, "rb") as rf:
-            while True:
-                chunk = rf.read(262144)
+    conn = None
+    with os.fdopen(fd, "rb") as rf:
+        st_fd = os.fstat(rf.fileno())
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise ValueError(f"Remote path is not a regular file: {fp}")
+        file_size = int(st_fd.st_size)
+
+        conn = conn_cls(pinned_ip, host, port, timeout=max(5.0, min(300.0, float(timeout))))
+        try:
+            conn.putrequest("PUT", target, skip_host=True)
+            conn.putheader("Host", host)
+            conn.putheader("Content-Length", str(file_size))
+            conn.putheader("Content-Type", ct)
+            conn.putheader("Connection", "close")
+            conn.endheaders()
+            remaining = file_size
+            while remaining > 0:
+                chunk = rf.read(min(262144, remaining))
                 if not chunk:
-                    break
+                    raise RuntimeError("Source file shrank mid-upload during GCS stream.")
                 hasher.update(chunk)
                 conn.send(chunk)
                 bytes_sent += len(chunk)
-        resp = conn.getresponse()
-        resp.read(1024)
-        status_code = int(resp.status)
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+                remaining -= len(chunk)
+            resp = conn.getresponse()
+            resp.read(1024)
+            status_code = int(resp.status)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     if 300 <= status_code < 400:
         raise PermissionError(
@@ -4929,7 +4970,10 @@ class WorkerHandler(BaseHTTPRequestHandler):
                     msg = str(gcs_exc)
                     if raw_url and raw_url in msg:
                         msg = msg.replace(raw_url, "***REDACTED_URL***")
-                    q = urllib.parse.urlsplit(raw_url).query if raw_url else ""
+                    try:
+                        q = urllib.parse.urlsplit(raw_url).query if raw_url else ""
+                    except ValueError:
+                        q = ""
                     if q and q in msg:
                         msg = msg.replace(q, "***")
                     if isinstance(

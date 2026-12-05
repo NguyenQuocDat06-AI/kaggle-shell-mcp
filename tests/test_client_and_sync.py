@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
+import shlex
 import tarfile
 import zipfile
 from pathlib import Path
@@ -194,8 +196,12 @@ def test_worker_client_v12_fallbacks_and_local_guards(
     )
     sha = "a" * 64
 
+    seen_cmds: list[str] = []
+
     def _fake_v12_term(cmd: str, timeout_sec: float = 60.0) -> dict:
-        if "difflib" in cmd:
+        seen_cmds.append(cmd)
+        py_src = shlex.split(cmd, posix=True)[2]
+        if "difflib" in py_src:
             return {
                 "exit_code": 0,
                 "output": json.dumps(
@@ -209,17 +215,17 @@ def test_worker_client_v12_fallbacks_and_local_guards(
                     }
                 ),
             }
-        if "'truncated':trunc" in cmd and "files={}" in cmd:
+        if "'truncated':trunc" in py_src and "files={}" in py_src:
             return {
                 "exit_code": 0,
                 "output": json.dumps({"root": "/kaggle/working", "files": {"a.py": {"size": 2, "mtime": 1.0, "sha256": sha}}, "truncated": False}),
             }
-        if "'total_lines':total" in cmd:
+        if "'total_lines':total" in py_src:
             return {
                 "exit_code": 0,
                 "output": json.dumps({"path": "/kaggle/working/a.py", "content": "x=1", "sha256": sha, "total_lines": 1, "start_line": 1, "end_line": 1, "truncated": False}),
             }
-        if "/tmp/kgsh_cache" in cmd:
+        if "/tmp/kgsh_cache" in py_src:
             return {
                 "exit_code": 0,
                 "output": json.dumps({"ok": True, "freed_bytes": 1024, "freed_mb": 0.0, "removed_entries": 1, "cleaned_logs": 0, "cache_dir": "/tmp/kgsh_cache"}),
@@ -228,10 +234,21 @@ def test_worker_client_v12_fallbacks_and_local_guards(
 
     monkeypatch.setattr(client, "term_exec", _fake_v12_term)
 
-    assert client.fs_patch_text("/kaggle/working/a.py", "x", "y", expected_sha256=sha)["ok"] is True
-    assert "a.py" in client.fs_manifest("/kaggle/working")["files"]
-    assert client.fs_read_lines("/kaggle/working/a.py", 1, 10)["sha256"] == sha
+    evil_path = '/kaggle/working/$(id)`whoami`"evil.py'
+    assert client.fs_patch_text(evil_path, "x", "y", expected_sha256=sha)["ok"] is True
+    assert "a.py" in client.fs_manifest(evil_path)["files"]
+    assert client.fs_read_lines(evil_path, 1, 10)["sha256"] == sha
     assert client.clean_cache()["ok"] is True
+
+    # Verify all 404 fallback commands strictly single-quote Python code via shlex.quote (no bash expansion!)
+    assert len(seen_cmds) == 4
+    for cmd in seen_cmds:
+        assert cmd.startswith("python3 -c '")
+        argv = shlex.split(cmd, posix=True)
+        assert len(argv) == 3 and argv[:2] == ["python3", "-c"]
+        ast.parse(argv[2])
+    for cmd in seen_cmds[:3]:
+        assert evil_path in shlex.split(cmd, posix=True)[2]
 
 
 def test_sync_pack_filters_secrets_and_unpack_enforces_traversal_and_size_caps(
