@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import io
 import os
+import stat
 import tarfile
 from pathlib import Path
+from typing import Any
 
 IGNORE_DIRS = {
     ".git",
@@ -231,3 +235,245 @@ def unpack_tar_gz_file(
     """Safely extract a .tar.gz file from disk into dest_dir without loading the archive in RAM."""
     with tarfile.open(tar_path, mode="r:gz") as tf:
         return _extract_tarfile_safe(tf, dest_dir, max_bytes=max_bytes)
+
+
+DEFAULT_MANIFEST_MAX_HASH_BYTES = 16 * 1024 * 1024  # 16 MiB cap so checkpoints never stall hashing
+
+
+def load_kgshignore(root: Path) -> list[str]:
+    """Load ignore patterns from `<root>/.kgshignore` (comments, blank lines, and `!` negations stripped)."""
+    base = Path(root).expanduser().resolve()
+    ignore_file = base / ".kgshignore"
+    if not ignore_file.is_file() or ignore_file.is_symlink():
+        return []
+    patterns: list[str] = []
+    try:
+        raw_lines = ignore_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for raw in raw_lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("!"):
+            continue
+        patterns.append(line)
+    return patterns
+
+
+def _matches_ignore_pattern(rel_posix: str, name: str, *, is_dir: bool, pattern: str) -> bool:
+    pat = str(pattern or "").strip()
+    if not pat or pat.startswith("#") or pat.startswith("!"):
+        return False
+    dir_only = pat.endswith("/")
+    clean = pat.lstrip("/").rstrip("/")
+    if clean.startswith("./"):
+        clean = clean[2:]
+    if not clean:
+        return False
+
+    parts = [p for p in rel_posix.split("/") if p]
+    if dir_only:
+        if is_dir:
+            if "/" in clean:
+                return rel_posix == clean or fnmatch.fnmatch(rel_posix, clean)
+            return fnmatch.fnmatch(name, clean) or any(fnmatch.fnmatch(p, clean) for p in parts)
+        # For files, check if any parent directory matches the dir-only pattern
+        parent_parts = parts[:-1]
+        if "/" in clean:
+            parent_rel = "/".join(parent_parts)
+            return parent_rel == clean or parent_rel.startswith(clean + "/") or fnmatch.fnmatch(parent_rel, clean)
+        return any(fnmatch.fnmatch(p, clean) for p in parent_parts)
+
+    if "/" in clean:
+        return (
+            rel_posix == clean
+            or rel_posix.startswith(clean + "/")
+            or fnmatch.fnmatch(rel_posix, clean)
+        )
+    return (
+        fnmatch.fnmatch(name, clean)
+        or fnmatch.fnmatch(rel_posix, clean)
+        or any(fnmatch.fnmatch(p, clean) for p in parts)
+    )
+
+
+def _matches_any_ignore(rel_posix: str, name: str, *, is_dir: bool, patterns: list[str]) -> bool:
+    return any(
+        _matches_ignore_pattern(rel_posix, name, is_dir=is_dir, pattern=pat)
+        for pat in patterns
+    )
+
+
+def _hash_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as rf:
+        while True:
+            chunk = rf.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_local_manifest(
+    root: Path,
+    *,
+    extra_ignores: list[str] | None = None,
+    max_file_hash_bytes: int = DEFAULT_MANIFEST_MAX_HASH_BYTES,
+) -> dict[str, dict[str, Any]]:
+    """Build `{rel_posix: {size, mtime, sha256}}` respecting `.kgshignore` and ALWAYS excluding secrets."""
+    src = Path(root).expanduser().resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Local path does not exist: {src}")
+    if src.is_symlink():
+        raise PermissionError(f"Refused to build manifest for symlink root: {src}")
+    if src.is_file():
+        if is_secret_file(src):
+            raise PermissionError(
+                f"Refused to include credential file '{src.name}' in sync manifest."
+            )
+        st = os.lstat(src)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        sha = _hash_file_sha256(src) if st.st_size <= max_file_hash_bytes else ""
+        return {
+            src.name: {
+                "size": st.st_size,
+                "mtime": round(st.st_mtime, 3),
+                "sha256": sha,
+            }
+        }
+
+    patterns = load_kgshignore(src)
+    if extra_ignores:
+        patterns.extend(
+            str(p).strip()
+            for p in extra_ignores
+            if isinstance(p, str) and p.strip() and not p.strip().startswith(("!", "#"))
+        )
+
+    manifest: dict[str, dict[str, Any]] = {}
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        dp = Path(dirpath)
+        keep_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            child_dir = dp / dname
+            if child_dir.is_symlink():
+                continue
+            if _should_skip(child_dir, include_secrets=False):
+                continue
+            rel_dir = child_dir.relative_to(src).as_posix()
+            if _matches_any_ignore(rel_dir, dname, is_dir=True, patterns=patterns):
+                continue
+            keep_dirs.append(dname)
+        dirnames[:] = keep_dirs
+
+        for fname in sorted(filenames):
+            fpath = dp / fname
+            if fpath.is_symlink():
+                continue
+            # Unconditional secret & default ignore enforcement (never bypassed by .kgshignore)
+            if is_secret_file(fpath) or _should_skip(fpath, include_secrets=False):
+                continue
+            rel_posix = fpath.relative_to(src).as_posix()
+            if _matches_any_ignore(rel_posix, fname, is_dir=False, patterns=patterns):
+                continue
+            try:
+                st = os.lstat(fpath)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                sha = _hash_file_sha256(fpath) if st.st_size <= max_file_hash_bytes else ""
+            except OSError:
+                continue
+            manifest[rel_posix] = {
+                "size": st.st_size,
+                "mtime": round(st.st_mtime, 3),
+                "sha256": sha,
+            }
+    return manifest
+
+
+def compute_delta_files(
+    local_manifest: dict[str, dict[str, Any]],
+    remote_manifest: dict[str, Any],
+) -> list[str]:
+    """Return sorted relative POSIX paths present locally that are missing or changed on remote."""
+    if (
+        isinstance(remote_manifest, dict)
+        and "files" in remote_manifest
+        and isinstance(remote_manifest["files"], dict)
+        and ("root" in remote_manifest or "truncated" in remote_manifest)
+    ):
+        remote_files: dict[str, Any] = remote_manifest["files"]
+    elif isinstance(remote_manifest, dict):
+        remote_files = remote_manifest
+    else:
+        remote_files = {}
+
+    changed: list[str] = []
+    for rel_path in sorted(local_manifest.keys()):
+        lmeta = local_manifest[rel_path]
+        rmeta = remote_files.get(rel_path)
+        if not isinstance(rmeta, dict):
+            changed.append(rel_path)
+            continue
+        if int(lmeta.get("size", -1)) != int(rmeta.get("size", -2)):
+            changed.append(rel_path)
+            continue
+        lsha = str(lmeta.get("sha256") or "").strip().lower()
+        rsha = str(rmeta.get("sha256") or "").strip().lower()
+        if lsha and rsha:
+            if lsha != rsha:
+                changed.append(rel_path)
+        else:
+            lmtime = float(lmeta.get("mtime", 0.0))
+            rmtime = float(rmeta.get("mtime", 0.0))
+            if abs(lmtime - rmtime) > 1.0:
+                changed.append(rel_path)
+    return changed
+
+
+def pack_selected_files_tar_gz(
+    root: Path,
+    rel_paths: list[str],
+    *,
+    prefix: str = "",
+) -> bytes:
+    """Pack only selected relative paths under `root` into a compressed tar.gz buffer (secret-safe)."""
+    src = Path(root).expanduser().resolve()
+    if not src.is_dir():
+        raise FileNotFoundError(f"Local root directory does not exist: {src}")
+
+    clean_prefix = str(prefix or "").replace("\\", "/").strip("/")
+    if clean_prefix:
+        for part in clean_prefix.split("/"):
+            if part in {"", ".", ".."} or ":" in part or "\x00" in part:
+                raise ValueError(f"Invalid archive prefix: {prefix!r}")
+
+    seen: set[str] = set()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=4) as tf:
+        for raw_rel in rel_paths:
+            norm_rel = str(raw_rel or "").replace("\\", "/").strip()
+            if not norm_rel:
+                continue
+            if norm_rel.startswith("/") or "\x00" in norm_rel:
+                raise ValueError(f"Invalid relative path in selection: {raw_rel!r}")
+            target = _ensure_no_symlink_escape(src, norm_rel)
+            if not target.exists():
+                raise FileNotFoundError(f"Selected file does not exist: {target}")
+            if target.is_symlink():
+                raise PermissionError(f"Refused to pack symlink file: {raw_rel!r}")
+            st = os.lstat(target)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Selected path is not a regular file: {raw_rel!r}")
+            if is_secret_file(target):
+                raise PermissionError(
+                    f"Refused to pack credential file '{target.name}' to prevent secret leakage."
+                )
+            rel_posix = target.relative_to(src).as_posix()
+            if rel_posix in seen:
+                continue
+            seen.add(rel_posix)
+            arcname = f"{clean_prefix}/{rel_posix}" if clean_prefix else rel_posix
+            tf.add(str(target), arcname=arcname, recursive=False)
+    return buf.getvalue()
