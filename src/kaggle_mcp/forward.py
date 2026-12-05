@@ -250,18 +250,26 @@ def create_forward_server(
             self.wfile.flush()
 
         def _read_body(self) -> tuple[bytes | None, int | None, str]:
-            te = (self.headers.get("Transfer-Encoding") or "").strip()
-            raw_cl = self.headers.get("Content-Length")
-            if te and raw_cl is None:
-                return None, 411, "Chunked request bodies without Content-Length are not supported."
-            if raw_cl is None:
+            te_values = [v.strip() for v in (self.headers.get_all("Transfer-Encoding") or []) if v.strip()]
+            cl_values = self.headers.get_all("Content-Length") or []
+
+            if te_values and cl_values:
+                return (
+                    None,
+                    400,
+                    "Refused ambiguous request containing both Transfer-Encoding and Content-Length.",
+                )
+            if te_values:
+                return None, 501, "Transfer-Encoding is not supported by loopback port forwarder."
+            if len(cl_values) > 1:
+                return None, 400, "Duplicate Content-Length headers are not permitted."
+            if not cl_values:
                 return b"", None, ""
-            try:
-                content_len = int(raw_cl.strip())
-            except ValueError:
+
+            raw_cl = cl_values[0].strip()
+            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
                 return None, 400, "Invalid Content-Length header."
-            if content_len < 0:
-                return None, 400, "Negative Content-Length header."
+            content_len = int(raw_cl)
             if content_len > MAX_FORWARD_BODY_BYTES:
                 return (
                     None,
@@ -349,7 +357,9 @@ def create_forward_server(
             self.send_response(status)
             for hk, hv in resp_hdrs:
                 self.send_header(hk, hv)
-            self.send_header("Content-Length", str(len(resp_body)))
+            # RFC 7230 §3.3.2: MUST NOT send Content-Length on 1xx or 204 responses
+            if not (status == 204 or 100 <= status < 200):
+                self.send_header("Content-Length", str(len(resp_body)))
             self.send_header("Connection", "close")
             self.end_headers()
 

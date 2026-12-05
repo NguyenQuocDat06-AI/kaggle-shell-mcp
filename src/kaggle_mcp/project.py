@@ -274,8 +274,9 @@ def _validate_secrets_section(raw_secrets: Any) -> dict[str, list[str]]:
                 "API token! List environment variable NAMES only, never secret tokens."
             )
         if not _ENV_VAR_NAME_RE.match(name):
+            masked = f"{name[:4]}..." if len(name) > 4 else name
             raise ValueError(
-                f"SECURITY ERROR: Invalid environment variable name in [secrets].from_env: {name[:32]!r}. "
+                f"SECURITY ERROR: Invalid environment variable name in [secrets].from_env (starting with {masked!r}). "
                 "Expected a valid POSIX env var identifier (letters, digits, underscore, not starting with a digit)."
             )
         upper = name.upper()

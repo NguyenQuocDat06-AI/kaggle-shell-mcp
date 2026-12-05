@@ -104,6 +104,7 @@ def test_load_project_config_stops_at_home_directory(
         ('[secrets]\nfrom_env = ["HF_TOKEN=hf_inline_leak_444"]\n', "hf_inline_leak_444"),
         ('[secrets]\nfrom_env = ["sk-proj-literal-openai-secret-999"]\n', "literal-openai-secret-999"),
         ('[secrets]\nfrom_env = ["KGAT_literal_kaggle_token_888"]\n', "literal_kaggle_token_888"),
+        ('[secrets]\nfrom_env = ["9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"]\n', "5e4f3a2b1c0d9e8f7a6b5c4d"),
         ('[secrets]\nfrom_env = { HF_TOKEN = "hf_dict_leak_777" }\n', "hf_dict_leak_777"),
         ('[worker]\nkaggle_key = "super_secret_kaggle_key"\n', "super_secret_kaggle_key"),
         ('api_token = "top_level_secret_12345"\n', "top_level_secret_12345"),
@@ -275,6 +276,8 @@ def test_create_forward_server_real_localhost_http_roundtrip() -> None:
                     "body": body,
                 }
             )
+            if path == "/no-content":
+                return {"status": 204, "headers": {"X-Empty": "yes"}, "body": b""}
             if path == "/fail":
                 raise RuntimeError(
                     "upstream failed at https://proxy.kaggle.net/k/99999/secret_jupyter_tok_xyz/proxy/8765"
@@ -372,7 +375,13 @@ def test_create_forward_server_real_localhost_http_roundtrip() -> None:
             assert "secret_jupyter_tok_xyz" not in r_err.text
             assert "/k/99999/***" in r_err.text
 
-        # 5. Raw socket tests: oversized Content-Length -> 413, negative Content-Length -> 400
+            # 4b. 204 No Content must omit Content-Length (RFC 7230 §3.3.2)
+            r_204 = http.get(f"{base}/no-content")
+            assert r_204.status_code == 204
+            assert "content-length" not in r_204.headers
+            assert r_204.headers.get("x-empty") == "yes"
+
+        # 5. Raw socket tests: oversized CL -> 413, negative CL -> 400, CL+TE -> 400, TE -> 501, dup CL -> 400
         with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
             sock.sendall(
                 f"POST /huge HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {forward.MAX_FORWARD_BODY_BYTES + 1}\r\n\r\n".encode()
@@ -384,6 +393,27 @@ def test_create_forward_server_real_localhost_http_roundtrip() -> None:
             sock.sendall(b"POST /neg HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -5\r\n\r\n")
             raw_400 = sock.recv(4096).decode("utf-8", errors="replace")
             assert raw_400.startswith("HTTP/1.1 400")
+
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+            sock.sendall(
+                b"POST /clte HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n"
+            )
+            raw_clte = sock.recv(4096).decode("utf-8", errors="replace")
+            assert raw_clte.startswith("HTTP/1.1 400")
+
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+            sock.sendall(
+                b"POST /te HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            )
+            raw_te = sock.recv(4096).decode("utf-8", errors="replace")
+            assert raw_te.startswith("HTTP/1.1 501")
+
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+            sock.sendall(
+                b"POST /dupcl HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\nabcd"
+            )
+            raw_dup = sock.recv(4096).decode("utf-8", errors="replace")
+            assert raw_dup.startswith("HTTP/1.1 400")
 
         with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
             sock.sendall(b"GET //evil.example/path HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
@@ -1056,3 +1086,102 @@ def test_run_project_command_auto_down_runs_on_failure_and_notify_uses_shell_fal
     argv, kw = subproc_calls[0]
     assert argv[:2] == ["notify-send", "--"]
     assert kw.get("shell") is False
+
+
+def test_run_project_command_auto_down_runs_when_setup_fails(
+    tmp_path: Path,
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj = tmp_path / "setup_fail_proj"
+    (proj / ".git").mkdir(parents=True)
+    (proj / "kgsh.toml").write_text('[worker]\nsetup = ["pip install nonexistent-pkg"]\n', encoding="utf-8")
+    (proj / "train.py").write_text("print(1)\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        launcher,
+        "launch_worker",
+        lambda _s, **kw: {"slot": kw.get("slot", "1"), "reused_existing": False, "session_id": "s_new"},
+    )
+    shutdown_slots: list[str] = []
+    monkeypatch.setattr(
+        launcher,
+        "shutdown_slot",
+        lambda _s, slot="1", **kw: shutdown_slots.append(slot) or {"slot": slot, "stopped": True},
+    )
+
+    class _SetupFailClient:
+        def __init__(self, settings: Settings, slot: str = "1", caller: str = "cli") -> None:
+            self.slot = slot
+
+        def fs_manifest(self, remote_path: str = "/kaggle/working") -> dict[str, Any]:
+            return {"root": remote_path, "files": {}, "truncated": False}
+
+        def fs_push_tar_bytes(self, tar_bytes: bytes, remote_path: str = "/kaggle/working") -> dict[str, Any]:
+            return {"ok": True}
+
+        def term_exec(self, command: str, session: str = "default", timeout_sec: float = 60.0) -> dict[str, Any]:
+            return {"exit_code": 1, "output": "ERROR: No matching distribution"}
+
+    monkeypatch.setattr(runner, "WorkerClient", _SetupFailClient)
+
+    with pytest.raises(RuntimeError, match="Setup command failed"):
+        runner.run_project_command(
+            sample_settings,
+            "train.py",
+            auto_down=True,
+            cwd=proj,
+            stream_output=False,
+        )
+    # GPU slot MUST still be shut down so freshly booted VM does not leak quota
+    assert shutdown_slots == ["1"]
+
+
+def test_stream_job_killed_with_none_exit_code_and_notebook_dotfile_and_traversal(
+    tmp_path: Path,
+) -> None:
+    class _KilledClient:
+        def job_logs_chunk(self, job_id: str, offset: int = 0, max_bytes: int = 65536) -> dict[str, Any]:
+            return {
+                "chunk": "Killed\n",
+                "next_offset": 7,
+                "job": {"job_id": job_id, "status": "killed", "exit_code": None},
+            }
+
+    ec, out, _ = runner._stream_job_until_exit(_KilledClient(), "job_oom", poll_sec=0.01, stream_output=False)
+    assert ec == 1
+    assert "Killed" in out
+
+    written: list[str] = []
+
+    class _DummyNbClient:
+        def fs_write_text(self, remote_path: str, content: str) -> dict[str, Any]:
+            written.append(remote_path)
+            return {"ok": True}
+
+    # Path traversal in remote notebook target must be rejected before uploading runner script
+    with pytest.raises(ValueError, match="traversal"):
+        runner._prepare_command_and_notebook(
+            _DummyNbClient(),
+            "../../etc/evil.ipynb",
+            extra_args=[],
+            work_dir=tmp_path,
+            sync_root=tmp_path,
+            remote_project_dir="/kaggle/working/proj",
+            nb_out="",
+        )
+    assert written == []
+
+    # Dotfile notebook preserves its leading dot (lstrip("./") must NOT strip ".")
+    cmd, _name, remote_out, _local_out, _runner_script = runner._prepare_command_and_notebook(
+        _DummyNbClient(),
+        "./.hidden.ipynb",
+        extra_args=[],
+        work_dir=tmp_path,
+        sync_root=tmp_path,
+        remote_project_dir="/kaggle/working/proj",
+        nb_out="",
+    )
+    assert "/kaggle/working/proj/.hidden.ipynb" in cmd
+    assert "/kaggle/working/proj/.hidden_executed_" in remote_out

@@ -550,7 +550,11 @@ def _stream_job_until_exit(
             final_job = job
         status = str(final_job.get("status", "running")).lower()
         if status != "running":
-            exit_code = int(final_job.get("exit_code") or 0)
+            raw_ec = final_job.get("exit_code")
+            if raw_ec is None:
+                exit_code = 0 if status in {"completed", "done", "succeeded"} else 1
+            else:
+                exit_code = int(raw_ec)
             return exit_code, "".join(chunks), final_job
 
         time.sleep(max(0.01, float(poll_sec)))
@@ -627,7 +631,6 @@ def _prepare_command_and_notebook(
     if is_notebook:
         uid = uuid.uuid4().hex[:8]
         runner_remote = f"/tmp/_kgsh_nb_runner_{uid}.py"
-        client.fs_write_text(runner_remote, _NOTEBOOK_RUNNER_SCRIPT)
 
         if local_file is not None:
             try:
@@ -641,9 +644,17 @@ def _prepare_command_and_notebook(
             remote_nb_in = _validate_remote_dir(raw_target)
             default_local_out = work_dir / f"{Path(remote_nb_in).stem}_executed.ipynb"
         else:
-            rel_clean = raw_target.replace("\\", "/").lstrip("./")
+            rel_clean = raw_target.replace("\\", "/")
+            while rel_clean.startswith("./"):
+                rel_clean = rel_clean[2:]
+            if not rel_clean or any(part == ".." for part in rel_clean.split("/")):
+                raise ValueError(f"Notebook target must not contain '..' path traversal: {target!r}")
             remote_nb_in = posixpath.normpath(posixpath.join(remote_project_dir, rel_clean))
             _validate_remote_dir(remote_nb_in)
+            if remote_nb_in != remote_project_dir and not remote_nb_in.startswith(
+                remote_project_dir + "/"
+            ):
+                raise ValueError(f"Notebook target escapes remote project directory: {target!r}")
             default_local_out = work_dir / f"{Path(rel_clean).stem}_executed.ipynb"
 
         if nb_out:
@@ -657,6 +668,8 @@ def _prepare_command_and_notebook(
             nb_parent = remote_project_dir
         remote_nb_out = posixpath.join(nb_parent, f"{Path(remote_nb_in).stem}_executed_{uid}.ipynb")
 
+        # Upload static runner only after all paths are validated
+        client.fs_write_text(runner_remote, _NOTEBOOK_RUNNER_SCRIPT)
         argv_parts = ["python3", runner_remote, remote_nb_in, remote_nb_out, *clean_args]
         cmd = " ".join(shlex.quote(p) for p in argv_parts)
         return cmd, f"nb:{Path(remote_nb_in).name}", remote_nb_out, local_nb_out, runner_remote
@@ -777,43 +790,11 @@ def run_project_command(
         else:
             missing_secrets.append(name)
 
-    if secrets_to_inject:
-        try:
-            client.secrets_set(secrets_to_inject)
-        except Exception as exc:
-            safe_msg = _scrub_secret_values(str(exc), list(secrets_to_inject.values()))
-            raise RuntimeError(f"Failed to inject project secrets: {safe_msg}") from None
-
-    # Sync workspace via delta manifest (with fallback to client.fs_push)
-    remote_project_dir, sync_result = _sync_workspace(client, sync_root, remote_dir)
-
-    # Execute optional [worker].setup commands on fresh worker boot
+    remote_project_dir = ""
+    sync_result: dict[str, Any] = {}
     setup_results: list[dict[str, Any]] = []
-    if booted_new and worker_cfg.get("setup"):
-        for setup_cmd in worker_cfg["setup"]:
-            full_setup = f"cd {shlex.quote(remote_project_dir)} && {setup_cmd}"
-            sres = client.term_exec(full_setup, session="default", timeout_sec=300.0)
-            setup_results.append(
-                {
-                    "command": setup_cmd,
-                    "exit_code": int(sres.get("exit_code") or 0),
-                }
-            )
-            if int(sres.get("exit_code") or 0) != 0:
-                raise RuntimeError(
-                    f"Setup command failed (exit={sres.get('exit_code')}): {setup_cmd}"
-                )
-
-    cmd, job_name, remote_nb_out, local_nb_out, runner_remote = _prepare_command_and_notebook(
-        client,
-        target,
-        extra_args=list(extra_args or []),
-        work_dir=work_dir,
-        sync_root=sync_root,
-        remote_project_dir=remote_project_dir,
-        nb_out=nb_out,
-    )
-
+    cmd = ""
+    runner_remote = ""
     exit_code: int | None = None
     output_text = ""
     job_meta: dict[str, Any] = {}
@@ -823,6 +804,42 @@ def run_project_command(
     notified = False
 
     try:
+        if secrets_to_inject:
+            try:
+                client.secrets_set(secrets_to_inject)
+            except Exception as exc:
+                safe_msg = _scrub_secret_values(str(exc), list(secrets_to_inject.values()))
+                raise RuntimeError(f"Failed to inject project secrets: {safe_msg}") from None
+
+        # Sync workspace via delta manifest (with fallback to client.fs_push)
+        remote_project_dir, sync_result = _sync_workspace(client, sync_root, remote_dir)
+
+        # Execute optional [worker].setup commands on fresh worker boot
+        if booted_new and worker_cfg.get("setup"):
+            for setup_cmd in worker_cfg["setup"]:
+                full_setup = f"cd {shlex.quote(remote_project_dir)} && {setup_cmd}"
+                sres = client.term_exec(full_setup, session="default", timeout_sec=300.0)
+                setup_results.append(
+                    {
+                        "command": setup_cmd,
+                        "exit_code": int(sres.get("exit_code") or 0),
+                    }
+                )
+                if int(sres.get("exit_code") or 0) != 0:
+                    raise RuntimeError(
+                        f"Setup command failed (exit={sres.get('exit_code')}): {setup_cmd}"
+                    )
+
+        cmd, job_name, remote_nb_out, local_nb_out, runner_remote = _prepare_command_and_notebook(
+            client,
+            target,
+            extra_args=list(extra_args or []),
+            work_dir=work_dir,
+            sync_root=sync_root,
+            remote_project_dir=remote_project_dir,
+            nb_out=nb_out,
+        )
+
         job_meta = client.job_spawn(
             command=cmd,
             cwd=remote_project_dir,
