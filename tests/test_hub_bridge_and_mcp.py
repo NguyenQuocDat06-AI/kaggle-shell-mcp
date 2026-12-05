@@ -93,6 +93,24 @@ EXPECTED_TOOL_ANNOTATIONS: dict[str, dict[str, bool]] = {
         "idempotentHint": True,
         "openWorldHint": True,
     },
+    "fs_inspect": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "kaggle_hub": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "kaggle_submit": {
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
     "kaggle_wheelhouse": {
         "readOnlyHint": False,
         "destructiveHint": False,
@@ -304,6 +322,7 @@ async def test_mcp_stdio_registers_all_tools_with_valid_annotations_and_clean_sc
             await session.initialize()
             result = await session.list_tools()
             names = {t.name for t in result.tools}
+            assert len(EXPECTED_MCP_TOOLS) == 17
             assert names == EXPECTED_MCP_TOOLS
             for tool in result.tools:
                 assert tool.description and len(tool.description) > 15
@@ -314,6 +333,33 @@ async def test_mcp_stdio_registers_all_tools_with_valid_annotations_and_clean_sc
                 expected = EXPECTED_TOOL_ANNOTATIONS[tool.name]
                 for hint_key, expected_bool in expected.items():
                     assert dumped[hint_key] is expected_bool, f"{tool.name}.{hint_key} mismatch: {dumped}"
+
+            # Verify all 3 MCP Resources are registered and readable over live stdio
+            res_list = await session.list_resources()
+            res_uris = {str(r.uri) for r in res_list.resources}
+            assert res_uris == {"kgsh://sessions", "kgsh://quota", "kgsh://project"}
+            for uri in ("kgsh://sessions", "kgsh://quota", "kgsh://project"):
+                read_res = await session.read_resource(uri)
+                assert read_res.contents
+                text_body = getattr(read_res.contents[0], "text", "")
+                parsed_body = json.loads(text_body)
+                assert isinstance(parsed_body, dict)
+                assert "worker_token" not in text_body
+
+            # Verify all 3 MCP Prompts are registered and render cleanly over live stdio
+            prompts_list = await session.list_prompts()
+            prompt_names = {p.name for p in prompts_list.prompts}
+            assert prompt_names == {
+                "kgsh_debug_oom",
+                "kgsh_train_and_monitor",
+                "kgsh_competition_submit",
+            }
+            p_oom = await session.get_prompt("kgsh_debug_oom", {"slot": "1", "job_id": "job_9"})
+            assert p_oom.messages and "CUDA_VRAM_OOM" in p_oom.messages[0].content.text
+            p_train = await session.get_prompt("kgsh_train_and_monitor", {"script": "finetune.py", "slot": "2"})
+            assert p_train.messages and "finetune.py" in p_train.messages[0].content.text
+            p_sub = await session.get_prompt("kgsh_competition_submit", {"competition": "titanic"})
+            assert p_sub.messages and "kaggle_submit" in p_sub.messages[0].content.text
 
 
 @pytest.mark.asyncio
@@ -454,9 +500,12 @@ def test_cli_wiring_for_attach_onboarding_and_secrets(
         config_path: Path | None = None,
         username: str = "",
         key: str = "",
+        with_skill: bool = False,
     ) -> dict[str, Any]:
-        onboarding_calls.append(("setup", {"client": client, "dry_run": dry_run, "config_path": config_path}))
-        return {"ok": True, "client": client, "dry_run": dry_run}
+        onboarding_calls.append(
+            ("setup", {"client": client, "dry_run": dry_run, "config_path": config_path, "with_skill": with_skill})
+        )
+        return {"ok": True, "client": client, "dry_run": dry_run, "with_skill": with_skill}
 
     fake_onboarding.run_init_wizard = _fake_init  # type: ignore[attr-defined]
     fake_onboarding.run_doctor = _fake_doctor  # type: ignore[attr-defined]
@@ -476,13 +525,14 @@ def test_cli_wiring_for_attach_onboarding_and_secrets(
     server._run_cli(["doctor", "--comp", "titanic", "--no-net", "--json"])
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
-    server._run_cli(["setup", "cursor", "--dry-run", "--config", "/tmp/custom_mcp.json"])
+    server._run_cli(["setup", "cursor", "--dry-run", "--config", "/tmp/custom_mcp.json", "--with-skill"])
     assert json.loads(capsys.readouterr().out)["client"] == "cursor"
     assert onboarding_calls[0][1]["non_interactive"] is True
     assert onboarding_calls[1][1]["settings"] is None
     assert onboarding_calls[1][1]["check_network"] is False
     assert onboarding_calls[1][1]["competition"] == "titanic"
     assert onboarding_calls[-1][1]["config_path"] == Path("/tmp/custom_mcp.json")
+    assert onboarding_calls[-1][1]["with_skill"] is True
 
     # 3. `kgsh secret <set|list|clear>`
     monkeypatch.setattr(server, "load_settings", lambda: sample_settings)
