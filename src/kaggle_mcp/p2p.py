@@ -210,6 +210,8 @@ def _validate_gcs_upload_url(url: str) -> str:
     raw = str(url or "").strip()
     if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in raw):
         raise ValueError("Presigned GCS upload URL is empty or contains invalid characters.")
+    if "\\" in raw:
+        raise ValueError("Presigned GCS upload URL must not contain backslashes.")
 
     parsed = urllib.parse.urlsplit(raw)
     if parsed.scheme.lower() != "https":
@@ -546,6 +548,9 @@ class IrohForwardHandle:
                 if stream is not None:
                     with contextlib.suppress(OSError):
                         stream.close()
+            with _HANDLE_LOCK:
+                with contextlib.suppress(ValueError):
+                    _ALL_IROH_HANDLES.remove(self)
 
     def __enter__(self) -> IrohForwardHandle:
         return self

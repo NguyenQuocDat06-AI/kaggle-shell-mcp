@@ -1358,15 +1358,18 @@ def shutdown_slot(
             if "404" in low or "not found" in low or "already" in low:
                 cancelled = True
 
-        if cancelled or out["shutdown_sent"] or force:
+        if cancelled or force:
             clear_active_session(s)
             out["stopped"] = True
-            record_local_activity(
-                s,
-                caller,
-                "shutdown",
-                f"Cancelled direct kernel session {ksid} for slot '{s}' ({base_kref})",
-            )
+            if not cancelled:
+                out["forced_clear"] = True
+                action_msg = (
+                    f"Force-cleared direct kernel session {ksid} for slot '{s}' ({base_kref}) "
+                    "after Kaggle API cancel failure"
+                )
+            else:
+                action_msg = f"Cancelled direct kernel session {ksid} for slot '{s}' ({base_kref})"
+            record_local_activity(s, caller, "shutdown", action_msg)
             return out
 
         sess.status = "unreachable"

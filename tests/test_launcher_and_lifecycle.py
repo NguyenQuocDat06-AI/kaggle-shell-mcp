@@ -413,6 +413,67 @@ def test_direct_transport_launch_redaction_and_cancel_session_shutdown(
     assert cancelled_ids == [424242]
 
 
+def test_direct_shutdown_keeps_session_when_rpc_succeeds_but_cancel_api_fails(
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    save_active_session(
+        ActiveSession(
+            session_id="direct_leak_guard",
+            worker_token="tok_guard",
+            kernel_ref="alice/kaggle-mcp-worker",
+            tunnel_url="https://kkb-production.jupyter-proxy.kaggle.net/k/9/SECRET_TOK/proxy/8765",
+            slot="1",
+            mode="live",
+            accelerator="NvidiaTeslaT4",
+            status="ready",
+            attached=True,
+            kernel_session_id=777888,
+            transport="direct",
+        ),
+        slot="1",
+    )
+
+    class FailingCancelKernelsClient:
+        def cancel_kernel_session(self, req: object) -> None:
+            raise RuntimeError("HTTP 503 Service Unavailable")
+
+    class FakeKaggleClient:
+        def __init__(self) -> None:
+            self.kernels = SimpleNamespace(kernels_api_client=FailingCancelKernelsClient())
+
+        def __enter__(self) -> FakeKaggleClient:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class FakeApi:
+        def build_kaggle_client(self) -> FakeKaggleClient:
+            return FakeKaggleClient()
+
+    monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s: FakeApi())
+    # Worker daemon /shutdown succeeds, but interactive Kaggle GPU VM cancel API fails!
+    monkeypatch.setattr(WorkerClient, "shutdown", lambda _self: {"ok": True, "shutting_down": True})
+
+    res_kept = launcher.shutdown_slot(sample_settings, slot="1", force=False)
+    assert res_kept["shutdown_sent"] is True
+    assert res_kept["stopped"] is False
+    assert res_kept["session_kept"] is True
+    assert "503" in res_kept["cancel_error"]
+    kept = load_active_session("1")
+    assert kept is not None
+    assert kept.kernel_session_id == 777888
+    assert kept.status == "unreachable"
+
+    # Explicit force=True clears local session even if cancel API still fails
+    res_forced = launcher.shutdown_slot(sample_settings, slot="1", force=True)
+    assert res_forced["stopped"] is True
+    assert res_forced["forced_clear"] is True
+    assert load_active_session("1") is None
+
+
 def test_tailscale_transport_requires_authkey_and_uses_ts_url(
     isolated_state_dir: Path,
     sample_settings: Settings,

@@ -344,13 +344,15 @@ def test_publish_remote_file_via_gcs_blocks_ssrf_bad_slug_and_redacts_errors(
                 raise RuntimeError(f"PUT failed to {url} with token opaque_blob_tok_secret")
             return {"ok": True, "bytes_uploaded": 128, "sha256": "0" * 64}
 
-    # Block non-Google / HTTP / metadata / userinfo presigned URLs BEFORE calling worker
+    # Block non-Google / HTTP / metadata / userinfo / backslash parser-differential presigned URLs BEFORE calling worker
     for bad_url in (
         "http://storage.googleapis.com/bucket/obj",
         "https://evil.example.com/upload",
         "https://169.254.169.254/latest/meta-data",
         "https://attacker@storage.googleapis.com/bucket/obj",
         "https://storage.googleapis.com:8443/bucket/obj",
+        "https://evil.com\\@storage.googleapis.com/bucket/obj",
+        "https://storage.googleapis.com\\evil/bucket/obj",
     ):
         fake_api, _ = _build_fake_gcs_kaggle_api(create_url=bad_url)
         monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s, a=fake_api: a)
@@ -454,6 +456,7 @@ def test_start_local_iroh_forward_loopback_lifecycle_and_error_redaction(
         handle.stop()
 
     assert handle.is_running() is False
+    assert handle not in p2p._ALL_IROH_HANDLES
 
     # Reject privileged/invalid ports
     for bad_port in (80, -1, 70000, True):
