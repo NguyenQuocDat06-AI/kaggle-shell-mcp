@@ -206,7 +206,7 @@ kgsh setup claude --with-skill --dry-run              # Preview MCP config merge
 
 ```bash
 # Run scripts or .ipynb notebooks with delta sync, RAM secrets, artifact pull & auto-shutdown
-kgsh run train.py -- --epochs 5 --pull ./outputs --down --notify
+kgsh run train.py --pull ./outputs --down --notify -- --epochs 5
 kgsh run notebook.ipynb --nb-out executed.ipynb -s 1
 
 # Watch local directory and delta-sync changed non-secret files (honors .kgshignore; blocks .env*)

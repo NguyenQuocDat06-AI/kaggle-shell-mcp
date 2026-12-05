@@ -139,7 +139,7 @@ cargo build --release --manifest-path tui/Cargo.toml
 ```powershell
 # 1. Boot nhanh ~12s không cần Cloudflare & chạy script/notebook với delta sync + tự tắt
 kgsh up -s 1 --transport direct
-kgsh run train.py -- --epochs 5 --pull .\outputs --down --notify
+kgsh run train.py --pull .\outputs --down --notify -- --epochs 5
 kgsh run experiment.ipynb --nb-out executed.ipynb -s 1
 
 # 2. Theo dõi tự đồng bộ delta, chuyển tiếp TensorBoard (loopback) & dọn dẹp an toàn
