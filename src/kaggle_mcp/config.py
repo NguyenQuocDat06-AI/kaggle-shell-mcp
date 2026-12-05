@@ -97,6 +97,7 @@ class Settings:
     ts_hostname: str = "kaggle-mcp-worker"
     kernel_slug: str = DEFAULT_KERNEL_SLUG
     state_dataset_slug: str = DEFAULT_STATE_DATASET_SLUG
+    default_transport: str = ""
 
     @property
     def kernel_ref(self) -> str:
@@ -173,6 +174,9 @@ class ActiveSession:
     enable_internet: bool = True
     status: str = ""  # "" | "provisioning" | "ready" | "unreachable"
     attached: bool = False
+    kernel_session_id: int | None = None
+    transport: str = ""  # "" | "direct" | "cloudflare" | "tailscale" | "iroh" | "attached"
+    spec_hash: str = ""
 
     @property
     def base_url(self) -> str:
@@ -356,6 +360,7 @@ def load_settings() -> Settings:
         state_dataset_slug=(
             os.environ.get("KAGGLE_MCP_STATE_DATASET") or DEFAULT_STATE_DATASET_SLUG
         ).strip(),
+        default_transport=(os.environ.get("KGSH_TRANSPORT") or "").strip().lower(),
     )
 
 

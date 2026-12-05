@@ -269,3 +269,569 @@ def test_shutdown_slot_guards_running_gpu_and_supports_run_scoped_cancel(
     assert res_batch["stopped"] is True
     assert pulled_calls == [bref]
     assert load_active_session("batch-1") is None
+
+
+def test_direct_transport_launch_redaction_and_cancel_session_shutdown(
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kaggle_mcp import attach
+
+    secret_token = "SUPER_SECRET_PROXY_TOKEN_XYZ"
+    jupyter_url = f"https://kkb-production.jupyter-proxy.kaggle.net/k/55555/{secret_token}/proxy"
+    cancelled_ids: list[int] = []
+    deleted_kernels: list[str] = []
+    poll_count = [0]
+
+    class FakeKernelsClient:
+        def create_kernel_session(self, req: object) -> SimpleNamespace:
+            assert getattr(req, "slug", "") == "alice/kaggle-mcp-worker"
+            assert getattr(req, "machine_shape", "") == "NvidiaTeslaT4"
+            return SimpleNamespace(
+                name="operations/op-123",
+                done=False,
+                metadata={"kernelSessionId": 424242},
+                response=None,
+                error=None,
+            )
+
+        def cancel_kernel_session(self, req: object) -> SimpleNamespace:
+            cancelled_ids.append(int(getattr(req, "kernel_session_id", 0)))
+            return SimpleNamespace()
+
+    class FakeOpsClient:
+        def get_operation(self, name: str = "") -> SimpleNamespace:
+            assert name == "operations/op-123"
+            poll_count[0] += 1
+            return SimpleNamespace(
+                name=name,
+                done=True,
+                metadata={"kernelSessionId": 424242},
+                response={"jupyterUrl": jupyter_url},
+                error=None,
+            )
+
+    class FakeKaggleClient:
+        def __init__(self) -> None:
+            self.kernels = SimpleNamespace(kernels_api_client=FakeKernelsClient())
+            self.common = SimpleNamespace(operations_client=FakeOpsClient())
+
+        def __enter__(self) -> FakeKaggleClient:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class FakeApi:
+        def build_kaggle_client(self) -> FakeKaggleClient:
+            return FakeKaggleClient()
+
+        def kernels_delete(self, ref: str, no_confirm: bool = True) -> None:
+            deleted_kernels.append(ref)
+
+    monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s: FakeApi())
+    monkeypatch.setattr(launcher.time, "sleep", lambda _sec: None)
+
+    def _fake_attach(link: str, slot: str = "1", force: bool = False, caller: str = "cli") -> dict:
+        assert link == jupyter_url
+        assert force is True
+        sess = ActiveSession(
+            session_id="direct_sid_1",
+            worker_token="direct_tok_1",
+            kernel_ref="attached://kkb-production.jupyter-proxy.kaggle.net",
+            tunnel_url=f"{jupyter_url}/proxy/8765",
+            slot=slot,
+            mode="live",
+            accelerator="Tesla T4 x2",
+            status="ready",
+            attached=True,
+        )
+        save_active_session(sess, slot=slot)
+        return {
+            "slot": slot,
+            "attached": True,
+            "session_id": "direct_sid_1",
+            "endpoint": attach.redact_proxy_url(sess.tunnel_url),
+            "accelerator": "Tesla T4 x2",
+            "gpus": [{"name": "Tesla T4"}],
+            "uptime_sec": 1.2,
+        }
+
+    monkeypatch.setattr(attach, "attach_session", _fake_attach)
+
+    progress_msgs: list[str] = []
+    res = launcher.launch_worker(
+        sample_settings,
+        slot="1",
+        accelerator="t4",
+        transport="direct",
+        mount_datasets=["alice/some-data"],
+        spec_hash="abc123def456",
+        progress_cb=lambda _p, _t, m: progress_msgs.append(m),
+    )
+
+    assert poll_count[0] == 1
+    assert res["transport"] == "direct"
+    assert res["kernel_session_id"] == 424242
+    assert res["spec_hash"] == "abc123def456"
+    assert res["warnings"]  # Warned about mount_datasets on direct interactive API
+    assert secret_token not in json.dumps(res)
+    assert all(secret_token not in m for m in progress_msgs)
+
+    saved = load_active_session("1")
+    assert saved is not None
+    assert saved.kernel_session_id == 424242
+    assert saved.transport == "direct"
+    assert saved.spec_hash == "abc123def456"
+    assert saved.attached is True
+
+    # Shutdown cancels kernel_session_id EVEN when worker RPC fails (offline/queued), NEVER deletes kernel!
+    monkeypatch.setattr(
+        WorkerClient,
+        "shutdown",
+        lambda _self: (_ for _ in ()).throw(RuntimeError(f"Offline {jupyter_url}")),
+    )
+    down = launcher.shutdown_slot(sample_settings, slot="1")
+    assert down["stopped"] is True
+    assert down["session_cancelled"] is True
+    assert cancelled_ids == [424242]
+    assert deleted_kernels == []
+    assert secret_token not in json.dumps(down)
+    assert load_active_session("1") is None
+
+    # Failure during attach cancels created kernel_session_id & redacts error!
+    cancelled_ids.clear()
+
+    def _failing_attach(link: str, **_kw: object) -> dict:
+        raise RuntimeError(f"Attach exploded for {link}")
+
+    monkeypatch.setattr(attach, "attach_session", _failing_attach)
+    with pytest.raises(RuntimeError) as exc_info:
+        launcher.launch_worker(sample_settings, slot="1", accelerator="t4", transport="direct")
+    assert secret_token not in str(exc_info.value)
+    assert cancelled_ids == [424242]
+
+
+def test_tailscale_transport_requires_authkey_and_uses_ts_url(
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="TS_AUTHKEY"):
+        launcher.launch_worker(sample_settings, slot="1", transport="tailscale")
+
+    ts_settings = Settings(
+        kaggle_username="alice",
+        kaggle_secret="KGAT_secret",
+        ts_authkey="tskey-auth-dummy",
+    )
+    bundle = build_bootstrap_bundle(
+        ts_settings,
+        session_id="ts_sid",
+        worker_token="ts_tok",
+        slot="1",
+        transport="tailscale",
+    )
+    src = (bundle / "bootstrap_worker.py").read_text(encoding="utf-8")
+    m = re.search(r'BOOTSTRAP_CONFIG_B64 = "([^"]+)"', src)
+    assert m is not None
+    cfg = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+    assert cfg["transport"] == "tailscale"
+    assert cfg["ts_authkey"] == "tskey-auth-dummy"
+
+    # Full tailscale launch connects strictly via ts_url (ignores cloudflare tunnel_url)
+    pushed_sid = [""]
+    probed_urls: list[str] = []
+
+    class FakeApi:
+        def kernels_push(self, folder: str, **_kwargs: object) -> SimpleNamespace:
+            src_txt = (Path(folder) / "bootstrap_worker.py").read_text(encoding="utf-8")
+            mm = re.search(r'BOOTSTRAP_CONFIG_B64 = "([^"]+)"', src_txt)
+            assert mm is not None
+            decoded = json.loads(base64.b64decode(mm.group(1)).decode("utf-8"))
+            assert decoded["transport"] == "tailscale"
+            pushed_sid[0] = decoded["session_id"]
+            return SimpleNamespace(
+                error=None,
+                version_number=5,
+                invalid_competition_sources=[],
+                invalid_dataset_sources=[],
+                invalid_model_sources=[],
+                invalid_kernel_sources=[],
+            )
+
+    monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s: FakeApi())
+    monkeypatch.setattr(launcher, "ensure_state_dataset", lambda _a, _s, slot="1": "alice/kaggle-mcp-state")
+    monkeypatch.setattr(
+        launcher,
+        "get_kernel_status",
+        lambda _a, _k: {"status": "RUNNING", "failure_message": ""},
+    )
+    monkeypatch.setattr(
+        launcher,
+        "fetch_remote_state",
+        lambda *_a, **_kw: {
+            "session_id": pushed_sid[0],
+            "tunnel_url": "https://should-be-ignored.trycloudflare.com",
+            "ts_url": "http://100.64.0.42:8765",
+        },
+    )
+    monkeypatch.setattr(launcher.time, "sleep", lambda _sec: None)
+
+    def _probe(url: str, sid: str) -> dict[str, object] | None:
+        probed_urls.append(url)
+        return {"ok": True, "uptime_sec": 3.1} if sid == pushed_sid[0] else None
+
+    monkeypatch.setattr(launcher, "probe_worker_ping", _probe)
+
+    res = launcher.launch_worker(ts_settings, slot="1", accelerator="cpu", transport="tailscale", wait_ready_sec=30)
+    assert res["transport"] == "tailscale"
+    assert res["endpoint"] == "http://100.64.0.42:8765"
+    assert probed_urls == ["http://100.64.0.42:8765"]
+    saved = load_active_session("1")
+    assert saved is not None and saved.transport == "tailscale" and saved.ts_url == "http://100.64.0.42:8765"
+
+
+def test_zero_secret_handshake_and_iroh_transport_via_host_sse(
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kaggle_mcp import batch, p2p
+
+    # 1. Bundle with zero_secret=True MUST omit kaggle_secret & state_dataset_ref
+    bundle = build_bootstrap_bundle(
+        sample_settings,
+        session_id="zs_sid",
+        worker_token="zs_tok_" + "a" * 32,
+        slot="1",
+        transport="iroh",
+        zero_secret=True,
+    )
+    worker_src = (bundle / "bootstrap_worker.py").read_text(encoding="utf-8")
+    assert sample_settings.kaggle_secret not in worker_src
+    m = re.search(r'BOOTSTRAP_CONFIG_B64 = "([^"]+)"', worker_src)
+    assert m is not None
+    decoded_cfg = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+    assert decoded_cfg["transport"] == "iroh"
+    assert decoded_cfg["zero_secret"] is True
+    assert "kaggle_secret" not in decoded_cfg
+    assert "state_dataset_ref" not in decoded_cfg
+
+    # 2. Full zero_secret + iroh launch via Host SSE [kgsh-hs1]
+    pushed_cfg: dict[str, object] = {}
+    ensure_ds_called = [False]
+    stopped_handles: list[str] = []
+
+    class FakeApi:
+        def kernels_push(self, folder: str, **_kwargs: object) -> SimpleNamespace:
+            src = (Path(folder) / "bootstrap_worker.py").read_text(encoding="utf-8")
+            mm = re.search(r'BOOTSTRAP_CONFIG_B64 = "([^"]+)"', src)
+            assert mm is not None
+            pushed_cfg.update(json.loads(base64.b64decode(mm.group(1)).decode("utf-8")))
+            assert "kaggle_secret" not in pushed_cfg
+            return SimpleNamespace(
+                error=None,
+                version_number=11,
+                invalid_competition_sources=[],
+                invalid_dataset_sources=[],
+                invalid_model_sources=[],
+                invalid_kernel_sources=[],
+            )
+
+        def kernels_logs_stream(self, ver_ref: str) -> list[str]:
+            assert ver_ref == "alice/kaggle-mcp-worker/11"
+            sealed = p2p.seal_handshake_payload(
+                str(pushed_cfg["worker_token"]),
+                {
+                    "session_id": pushed_cfg["session_id"],
+                    "transport": "iroh",
+                    "iroh_ticket": "node1234567890abcdefIROHTICKET",
+                    "ts": 1700000000.0,
+                },
+            )
+            return [f"[worker] booting\n{sealed}\n"]
+
+    monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s: FakeApi())
+    monkeypatch.setattr(
+        launcher,
+        "ensure_state_dataset",
+        lambda *_a, **_kw: ensure_ds_called.__setitem__(0, True),
+    )
+    monkeypatch.setattr(
+        launcher,
+        "get_kernel_status",
+        lambda _a, _k: {"status": "RUNNING", "failure_message": ""},
+    )
+    monkeypatch.setattr(
+        batch,
+        "collect_stream_window",
+        lambda gen, wait_sec=4.0: ("".join(gen), True),
+    )
+    monkeypatch.setattr(launcher.time, "sleep", lambda _sec: None)
+
+    class FakeHandle:
+        def __init__(self, ticket: str) -> None:
+            self.ticket = ticket
+            self.base_url = "http://127.0.0.1:45678"
+
+        def stop(self) -> None:
+            stopped_handles.append(self.ticket)
+
+    monkeypatch.setattr(
+        p2p,
+        "start_local_iroh_forward",
+        lambda ticket, local_port=0: FakeHandle(ticket),
+    )
+    monkeypatch.setattr(
+        launcher,
+        "probe_worker_ping",
+        lambda url, sid: {"ok": True, "uptime_sec": 2.0}
+        if url == "http://127.0.0.1:45678" and sid == pushed_cfg["session_id"]
+        else None,
+    )
+
+    res = launcher.launch_worker(
+        sample_settings,
+        slot="1",
+        accelerator="cpu",
+        transport="iroh",
+        zero_secret=True,
+        wait_ready_sec=30,
+    )
+    assert ensure_ds_called[0] is False
+    assert res["transport"] == "iroh"
+    assert res["zero_secret"] is True
+    assert res["endpoint"] == "http://127.0.0.1:45678"
+
+    saved = load_active_session("1")
+    assert saved is not None
+    assert saved.transport == "iroh"
+    assert saved.state_dataset_ref == ""
+
+    # Shutdown cleanly stops registered iroh forwarder
+    monkeypatch.setattr(WorkerClient, "shutdown", lambda _self: {"ok": True})
+    down = launcher.shutdown_slot(sample_settings, slot="1")
+    assert down["stopped"] is True
+    assert stopped_handles == ["node1234567890abcdefIROHTICKET"]
+
+
+def test_smart_queue_watchdog_retries_and_enforces_hard_cap_of_3(
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    push_count = [0]
+    deleted_refs: list[str] = []
+    progress_msgs: list[str] = []
+
+    class FakeApi:
+        def kernels_push(self, folder: str, **_kwargs: object) -> SimpleNamespace:
+            push_count[0] += 1
+            return SimpleNamespace(
+                error=None,
+                version_number=push_count[0],
+                invalid_competition_sources=[],
+                invalid_dataset_sources=[],
+                invalid_model_sources=[],
+                invalid_kernel_sources=[],
+            )
+
+        def kernels_delete(self, ref: str, no_confirm: bool = True) -> None:
+            deleted_refs.append(ref)
+
+    clock = [0.0]
+
+    def _sim_sleep(sec: float) -> None:
+        clock[0] += float(sec)
+
+    monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s: FakeApi())
+    monkeypatch.setattr(launcher, "ensure_state_dataset", lambda _a, _s, slot="1": "alice/kaggle-mcp-state")
+    monkeypatch.setattr(launcher, "fetch_remote_state", lambda *_a, **_kw: None)
+    monkeypatch.setattr(launcher.time, "sleep", _sim_sleep)
+    monkeypatch.setattr(launcher.time, "monotonic", lambda: clock[0])
+
+    # Always QUEUED -> passing queue_retries=99 MUST hard-cap at 3 retries (4 total pushes)
+    monkeypatch.setattr(
+        launcher,
+        "get_kernel_status",
+        lambda _a, _k: {"status": "QUEUED", "failure_message": ""},
+    )
+
+    res = launcher.launch_worker(
+        sample_settings,
+        slot="1",
+        accelerator="t4",
+        wait_ready_sec=30,
+        queue_timeout_sec=12,
+        queue_retries=99,
+        progress_cb=lambda _p, _t, m: progress_msgs.append(m),
+    )
+    assert res["ready"] is False
+    assert res["queue_retries_used"] == 3
+    assert len(deleted_refs) == 3
+    assert push_count[0] == 4
+    assert any("retry 1/3" in m for m in progress_msgs)
+    assert any("retry 3/3" in m for m in progress_msgs)
+
+
+def test_smart_queue_watchdog_recovers_on_retry_and_rotates_session(
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pushed_sids: list[str] = []
+    deleted_refs: list[str] = []
+
+    class FakeApi:
+        def kernels_push(self, folder: str, **_kwargs: object) -> SimpleNamespace:
+            src_txt = (Path(folder) / "bootstrap_worker.py").read_text(encoding="utf-8")
+            mm = re.search(r'BOOTSTRAP_CONFIG_B64 = "([^"]+)"', src_txt)
+            assert mm is not None
+            pushed_sids.append(json.loads(base64.b64decode(mm.group(1)).decode("utf-8"))["session_id"])
+            return SimpleNamespace(
+                error=None,
+                version_number=len(pushed_sids),
+                invalid_competition_sources=[],
+                invalid_dataset_sources=[],
+                invalid_model_sources=[],
+                invalid_kernel_sources=[],
+            )
+
+        def kernels_delete(self, ref: str, no_confirm: bool = True) -> None:
+            deleted_refs.append(ref)
+
+    clock = [0.0]
+    monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s: FakeApi())
+    monkeypatch.setattr(launcher, "ensure_state_dataset", lambda _a, _s, slot="1": "alice/kaggle-mcp-state")
+    monkeypatch.setattr(launcher.time, "sleep", lambda sec: clock.__setitem__(0, clock[0] + float(sec)))
+    monkeypatch.setattr(launcher.time, "monotonic", lambda: clock[0])
+
+    # Stuck QUEUED on push #1; RUNNING & live on push #2!
+    monkeypatch.setattr(
+        launcher,
+        "get_kernel_status",
+        lambda _a, _k: {"status": "QUEUED" if len(pushed_sids) == 1 else "RUNNING", "failure_message": ""},
+    )
+    monkeypatch.setattr(
+        launcher,
+        "fetch_remote_state",
+        lambda *_a, **_kw: (
+            {"session_id": pushed_sids[-1], "tunnel_url": "https://retried.trycloudflare.com"}
+            if len(pushed_sids) >= 2
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        launcher,
+        "probe_worker_ping",
+        lambda url, sid: {"ok": True, "uptime_sec": 1.5}
+        if url == "https://retried.trycloudflare.com" and sid == pushed_sids[-1]
+        else None,
+    )
+
+    res = launcher.launch_worker(
+        sample_settings,
+        slot="1",
+        accelerator="t4",
+        wait_ready_sec=30,
+        queue_timeout_sec=12,
+        queue_retries=2,
+    )
+    assert res["endpoint"] == "https://retried.trycloudflare.com"
+    assert res["queue_retries_used"] == 1
+    assert deleted_refs == ["alice/kaggle-mcp-worker"]
+    assert len(pushed_sids) == 2
+    assert pushed_sids[0] != pushed_sids[1]
+
+
+def test_smart_queue_watchdog_aborts_delete_if_kernel_flips_to_running_on_recheck(
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deleted_refs: list[str] = []
+    status_calls = [0]
+
+    class FakeApi:
+        def kernels_push(self, folder: str, **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                error=None,
+                version_number=1,
+                invalid_competition_sources=[],
+                invalid_dataset_sources=[],
+                invalid_model_sources=[],
+                invalid_kernel_sources=[],
+            )
+
+        def kernels_delete(self, ref: str, no_confirm: bool = True) -> None:
+            deleted_refs.append(ref)
+
+    def _flipping_status(_api: object, _ref: str) -> dict[str, str]:
+        status_calls[0] += 1
+        # Call 1 (t=6): QUEUED (sets queued_since=6)
+        # Call 2 (t=12): QUEUED (elapsed=6 < 10)
+        # Call 3 (t=18): QUEUED (elapsed=12 >= 10 -> triggers pre-delete recheck!)
+        # Call 4 (recheck): RUNNING -> MUST abort delete!
+        if status_calls[0] <= 3:
+            return {"status": "QUEUED", "failure_message": ""}
+        return {"status": "RUNNING", "failure_message": ""}
+
+    clock = [0.0]
+    monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s: FakeApi())
+    monkeypatch.setattr(launcher, "ensure_state_dataset", lambda _a, _s, slot="1": "alice/kaggle-mcp-state")
+    monkeypatch.setattr(launcher, "get_kernel_status", _flipping_status)
+    monkeypatch.setattr(launcher, "fetch_remote_state", lambda *_a, **_kw: None)
+    monkeypatch.setattr(launcher.time, "sleep", lambda sec: clock.__setitem__(0, clock[0] + float(sec)))
+    monkeypatch.setattr(launcher.time, "monotonic", lambda: clock[0])
+
+    res = launcher.launch_worker(
+        sample_settings,
+        slot="1",
+        accelerator="t4",
+        wait_ready_sec=30,
+        queue_timeout_sec=10,
+        queue_retries=2,
+    )
+    assert status_calls[0] >= 4
+    assert deleted_refs == []
+    assert res["queue_retries_used"] == 0
+
+
+def test_launch_workers_multi_signature_exposes_v12_params(
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+
+    sig = inspect.signature(launch_workers_multi)
+    for param in ("transport", "queue_timeout_sec", "queue_retries", "spec_hash", "zero_secret"):
+        assert param in sig.parameters
+
+    seen_kwargs: list[dict[str, object]] = []
+
+    def _fake_launch(settings: Settings, *, slot: str = "1", **kwargs: object) -> dict:
+        seen_kwargs.append({"slot": slot, **kwargs})
+        return {"slot": slot, "ok": True}
+
+    monkeypatch.setattr(launcher, "launch_worker", _fake_launch)
+    launch_workers_multi(
+        sample_settings,
+        slots=["1"],
+        transport="direct",
+        queue_timeout_sec=90,
+        queue_retries=2,
+        spec_hash="123456abcdef",
+        zero_secret=True,
+    )
+    assert seen_kwargs == [
+        {
+            "slot": "1",
+            "transport": "direct",
+            "queue_timeout_sec": 90,
+            "queue_retries": 2,
+            "spec_hash": "123456abcdef",
+            "zero_secret": True,
+        }
+    ]
