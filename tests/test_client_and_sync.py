@@ -146,6 +146,93 @@ def test_worker_client_fs_404_fallbacks(
         client.secrets_clear()
     assert len(cmds) == 8
 
+    # v1.2 fail-closed endpoints (fs_gcs_put & forward_request never fall back to PTY)
+    with pytest.raises(RuntimeError, match="GCS upload") as gcs_exc:
+        client.fs_gcs_put(
+            "/kaggle/working/out.bin",
+            "https://storage.googleapis.com/upload/o?sig=TOP_SECRET_GCS_SIG",
+        )
+    assert "TOP_SECRET_GCS_SIG" not in str(gcs_exc.value)
+    with pytest.raises(RuntimeError, match="/forward/proxy"):
+        client.forward_request(6006, "GET", "/")
+    assert len(cmds) == 8
+
+
+def test_worker_client_v12_fallbacks_and_local_guards(
+    sample_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sess = ActiveSession(
+        session_id="s1",
+        worker_token="tok",
+        kernel_ref="alice/k",
+        tunnel_url="https://demo.trycloudflare.com",
+        slot="1",
+    )
+    client = WorkerClient(sample_settings, slot="1", caller="mcp", session_override=sess)
+    assert "/fs/manifest" in client._SAFE_READONLY_POSTS
+    assert "/fs/read_lines" in client._SAFE_READONLY_POSTS
+    for mutating in ("/fs/patch_text", "/fs/gcs_put", "/forward/proxy", "/fs/clean_cache"):
+        assert mutating not in client._SAFE_READONLY_POSTS
+
+    # Local input validation before hitting network
+    with pytest.raises(ValueError, match="expected_sha256"):
+        client.fs_patch_text("/kaggle/working/a.py", "old", "new", expected_sha256="")
+    with pytest.raises(ValueError, match="presigned URL"):
+        client.fs_gcs_put("/kaggle/working/a.bin", "http://storage.googleapis.com/x")
+    with pytest.raises(ValueError, match="presigned URL"):
+        client.fs_gcs_put("/kaggle/working/a.bin", "https://evil.com/x")
+    with pytest.raises(ValueError, match="remote_port"):
+        client.forward_request(8765, "GET", "/")
+    with pytest.raises(ValueError, match="remote_port"):
+        client.forward_request(80, "GET", "/")
+
+    # Legacy 404 fallbacks for fs_patch_text, fs_manifest, fs_read_lines, clean_cache
+    monkeypatch.setattr(
+        client,
+        "_request",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("Worker HTTP 404: Not Found")),
+    )
+    sha = "a" * 64
+
+    def _fake_v12_term(cmd: str, timeout_sec: float = 60.0) -> dict:
+        if "difflib" in cmd:
+            return {
+                "exit_code": 0,
+                "output": json.dumps(
+                    {
+                        "ok": True,
+                        "path": "/kaggle/working/a.py",
+                        "old_sha256": sha,
+                        "new_sha256": "b" * 64,
+                        "replacements": 1,
+                        "diff_preview": "-x\n+y\n",
+                    }
+                ),
+            }
+        if "'truncated':trunc" in cmd and "files={}" in cmd:
+            return {
+                "exit_code": 0,
+                "output": json.dumps({"root": "/kaggle/working", "files": {"a.py": {"size": 2, "mtime": 1.0, "sha256": sha}}, "truncated": False}),
+            }
+        if "'total_lines':total" in cmd:
+            return {
+                "exit_code": 0,
+                "output": json.dumps({"path": "/kaggle/working/a.py", "content": "x=1", "sha256": sha, "total_lines": 1, "start_line": 1, "end_line": 1, "truncated": False}),
+            }
+        if "/tmp/kgsh_cache" in cmd:
+            return {
+                "exit_code": 0,
+                "output": json.dumps({"ok": True, "freed_bytes": 1024, "freed_mb": 0.0, "removed_entries": 1, "cleaned_logs": 0, "cache_dir": "/tmp/kgsh_cache"}),
+            }
+        return {"exit_code": 1, "output": "unexpected"}
+
+    monkeypatch.setattr(client, "term_exec", _fake_v12_term)
+
+    assert client.fs_patch_text("/kaggle/working/a.py", "x", "y", expected_sha256=sha)["ok"] is True
+    assert "a.py" in client.fs_manifest("/kaggle/working")["files"]
+    assert client.fs_read_lines("/kaggle/working/a.py", 1, 10)["sha256"] == sha
+    assert client.clean_cache()["ok"] is True
+
 
 def test_sync_pack_filters_secrets_and_unpack_enforces_traversal_and_size_caps(
     tmp_path: Path,

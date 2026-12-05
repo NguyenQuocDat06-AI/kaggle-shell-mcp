@@ -256,6 +256,8 @@ class WorkerClient:
         "/monitor",
         "/fs/list",
         "/fs/read_text",
+        "/fs/read_lines",
+        "/fs/manifest",
         "/fs/du",
         "/fs/inspect",
         "/fs/find",
@@ -539,6 +541,41 @@ class WorkerClient:
         last_res["uploaded_kb"] = round(total_bytes / 1024, 1)
         last_res["chunked"] = True
         return last_res
+
+    def fs_push_tar_bytes(
+        self,
+        tar_bytes: bytes,
+        remote_path: str = "/kaggle/working",
+        *,
+        progress_cb: Callable[[int, int], None] | None = None,
+        chunk_size: int = CHUNK_TRANSFER_BYTES,
+    ) -> dict[str, Any]:
+        """Upload a pre-packed .tar.gz buffer (e.g. delta sync) using chunked transfer when large."""
+        chunk_sz = max(1024, int(chunk_size))
+        if len(tar_bytes) > chunk_sz:
+            fd, tmp_name = tempfile.mkstemp(prefix="kgsh_delta_", suffix=".tar.gz")
+            os.close(fd)
+            tmp_tar = Path(tmp_name)
+            try:
+                tmp_tar.write_bytes(tar_bytes)
+                try:
+                    return self._upload_file_chunked(
+                        tmp_tar,
+                        mode="tar",
+                        filename="",
+                        remote_path=remote_path,
+                        chunk_sz=chunk_sz,
+                        progress_cb=progress_cb,
+                    )
+                except _LegacyTransferFallback:
+                    return self._legacy_fs_push_bytes(
+                        tar_bytes,
+                        remote_path,
+                        progress_cb=progress_cb,
+                    )
+            finally:
+                tmp_tar.unlink(missing_ok=True)
+        return self._legacy_fs_push_bytes(tar_bytes, remote_path, progress_cb=progress_cb)
 
     def fs_push(
         self,
@@ -1339,3 +1376,369 @@ class WorkerClient:
             if int(res.get("exit_code", 1)) != 0:
                 raise RuntimeError(f"Remote kill failed: {res.get('output', '')}") from None
             return {"ok": True, "pid": pid_i, "sig": sig_clean}
+
+    def fs_patch_text(
+        self,
+        remote_path: str,
+        old_text: str,
+        new_text: str,
+        *,
+        expected_sha256: str = "",
+        replace_all: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically patch text in a remote file with mandatory SHA-256 optimistic locking."""
+        if not isinstance(old_text, str) or old_text == "":
+            raise ValueError("old_text must be a non-empty string.")
+        if not isinstance(new_text, str):
+            raise ValueError("new_text must be a string.")
+        exp_sha = str(expected_sha256 or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", exp_sha):
+            raise ValueError(
+                "expected_sha256 is required and must be a 64-character hex SHA-256 digest "
+                "(read the file via fs_read_lines first)."
+            )
+        try:
+            return self._request(
+                "POST",
+                "/fs/patch_text",
+                json_body={
+                    "path": remote_path,
+                    "old_text": old_text,
+                    "new_text": new_text,
+                    "expected_sha256": exp_sha,
+                    "replace_all": bool(replace_all),
+                },
+                timeout=30.0,
+            ).json()
+        except RuntimeError as exc:
+            if (
+                "HTTP 404" not in str(exc)
+                or "File not found:" in str(exc)
+                or "Remote path not found:" in str(exc)
+            ):
+                raise
+            import json as _json
+
+            old_b64 = base64.b64encode(old_text.encode("utf-8")).decode("ascii")
+            new_b64 = base64.b64encode(new_text.encode("utf-8")).decode("ascii")
+            py = (
+                "python3 -c \"import base64,difflib,hashlib,hmac,json,os,pathlib,sys,uuid; "
+                f"raw_p=pathlib.Path({remote_path!r}); "
+                "assert not raw_p.is_symlink(), 'Refused symlink target'; "
+                "p=raw_p.resolve(); "
+                f"assert {self._is_writable_sandbox_expr('p')}, 'Refused unsafe path'; "
+                "raw=p.read_bytes(); "
+                "assert len(raw)<=10485760, 'File exceeds 10 MiB patch limit'; "
+                "old_sha=hashlib.sha256(raw).hexdigest(); "
+                f"exp={exp_sha!r}\n"
+                "if not hmac.compare_digest(old_sha, exp):\n"
+                " print(json.dumps({'conflict':True,'current_sha256':old_sha})); sys.exit(9)\n"
+                "txt=raw.decode('utf-8'); "
+                f"old_s=base64.b64decode({old_b64!r}).decode('utf-8'); "
+                f"new_s=base64.b64decode({new_b64!r}).decode('utf-8'); "
+                f"rall={bool(replace_all)!r}; cnt=txt.count(old_s)\n"
+                "if cnt==0: sys.stderr.write('old_text not found'); sys.exit(2)\n"
+                "if cnt>1 and not rall: sys.stderr.write(f'old_text matched {cnt} times'); sys.exit(3)\n"
+                "upd=txt.replace(old_s,new_s) if rall else txt.replace(old_s,new_s,1); "
+                "upd_b=upd.encode('utf-8'); new_sha=hashlib.sha256(upd_b).hexdigest(); "
+                "tmp=p.parent/f'.{p.name}.{uuid.uuid4().hex[:8]}.tmp'; "
+                "tmp.write_bytes(upd_b); os.replace(tmp,p); "
+                "diff=''.join(difflib.unified_diff(txt.splitlines(True),upd.splitlines(True),fromfile=f'a/{p.name}',tofile=f'b/{p.name}',n=2))[:4000]; "
+                "print(json.dumps({'ok':True,'path':str(p),'old_sha256':old_sha,'new_sha256':new_sha,'replacements':cnt if rall else 1,'diff_preview':diff}))\""
+            )
+            res = self.term_exec(py, timeout_sec=30.0)
+            ec = int(res.get("exit_code", 1))
+            out = res.get("output", "")
+            if ec == 9:
+                raise RuntimeError(
+                    f"Worker [slot={self.slot}] HTTP 409: SHA-256 mismatch on {remote_path} ({out.strip()})"
+                ) from None
+            if ec != 0:
+                raise RuntimeError(f"Remote patch_text failed: {out}") from None
+            for line in reversed(out.splitlines()):
+                try:
+                    return dict(_json.loads(line))
+                except Exception:
+                    continue
+            raise RuntimeError(f"Failed to parse remote patch_text response for {remote_path}") from None
+
+    def fs_manifest(
+        self,
+        remote_path: str = "/kaggle/working",
+        *,
+        max_entries: int = 5000,
+        max_sec: float = 5.0,
+    ) -> dict[str, Any]:
+        """Return delta-sync file manifest `{root, files: {rel: {size, mtime, sha256}}, truncated}`."""
+        try:
+            return self._request(
+                "POST",
+                "/fs/manifest",
+                json_body={
+                    "path": remote_path,
+                    "max_entries": int(max_entries),
+                    "max_sec": float(max_sec),
+                },
+                timeout=max(20.0, float(max_sec) + 15.0),
+            ).json()
+        except RuntimeError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+            import json as _json
+
+            py = (
+                "python3 -c \"import hashlib,json,os,pathlib,stat,time; "
+                f"root=pathlib.Path({remote_path!r}).resolve(); "
+                f"mx={int(max_entries)}; dl=time.monotonic()+{float(max_sec)!r}; "
+                "skip={'.git','__pycache__','.venv','venv','node_modules','.mypy_cache','.pytest_cache','.ruff_cache'}; "
+                "files={}; trunc=False; hashed=0\n"
+                "if root.is_dir():\n"
+                " for dp,dns,fns in os.walk(root,followlinks=False):\n"
+                "  dns[:]=[d for d in sorted(dns) if d not in skip and not (pathlib.Path(dp)/d).is_symlink()]\n"
+                "  for fn in sorted(fns):\n"
+                "   if len(files)>=mx or time.monotonic()>=dl: trunc=True; break\n"
+                "   fp=pathlib.Path(dp)/fn\n"
+                "   if fp.is_symlink(): continue\n"
+                "   try:\n"
+                "    st=os.lstat(fp)\n"
+                "    if not stat.S_ISREG(st.st_mode): continue\n"
+                "    sha=''\n"
+                "    if st.st_size<=16777216 and hashed+st.st_size<=134217728:\n"
+                "     h=hashlib.sha256()\n"
+                "     with open(fp,'rb') as rf:\n"
+                "      for ch in iter(lambda:rf.read(65536),b''): h.update(ch)\n"
+                "     sha=h.hexdigest(); hashed+=st.st_size\n"
+                "    files[fp.relative_to(root).as_posix()]={'size':st.st_size,'mtime':round(st.st_mtime,3),'sha256':sha}\n"
+                "   except OSError: continue\n"
+                "  if trunc: break\n"
+                "print(json.dumps({'root':str(root),'files':files,'truncated':trunc}))\""
+            )
+            out = self.term_exec(py, timeout_sec=max(20.0, float(max_sec) + 15.0)).get("output", "")
+            for line in reversed(out.splitlines()):
+                try:
+                    return dict(_json.loads(line))
+                except Exception:
+                    continue
+            return {"root": remote_path, "files": {}, "truncated": False}
+
+    def fs_read_lines(
+        self,
+        remote_path: str,
+        start_line: int = 1,
+        end_line: int = 200,
+    ) -> dict[str, Any]:
+        """Read 1-indexed inclusive line slice with full-file SHA-256 (ready for `fs_patch_text`)."""
+        s_line = max(1, int(start_line))
+        e_line = max(s_line, int(end_line))
+        try:
+            return self._request(
+                "POST",
+                "/fs/read_lines",
+                json_body={
+                    "path": remote_path,
+                    "start_line": s_line,
+                    "end_line": e_line,
+                },
+                timeout=20.0,
+            ).json()
+        except RuntimeError as exc:
+            if "HTTP 404" not in str(exc) or "Remote path not found" in str(exc) or "File not found" in str(exc):
+                raise
+            import json as _json
+
+            py = (
+                "python3 -c \"import hashlib,json,pathlib; "
+                f"fp=pathlib.Path({remote_path!r}).resolve(); "
+                "assert not str(fp).startswith('/tmp/kaggle_mcp_runtime'), 'Protected path'; "
+                "raw=fp.read_bytes(); sha=hashlib.sha256(raw).hexdigest(); "
+                "lines=raw.decode('utf-8','replace').splitlines(); total=len(lines); "
+                f"s={s_line}; e=min({e_line}, total) if total else 0; "
+                "sel=lines[s-1:e] if total and s<=total else []; "
+                "content='\\n'.join(sel); trunc=len(content)>262144 or (e<total and total>0); "
+                "content=content[:262144]; "
+                "print(json.dumps({'path':str(fp),'content':content,'sha256':sha,'total_lines':total,"
+                "'start_line':s,'end_line':e if sel else 0,'truncated':trunc}))\""
+            )
+            res = self.term_exec(py, timeout_sec=20.0)
+            if int(res.get("exit_code", 1)) != 0:
+                raise RuntimeError(f"Remote read_lines failed: {res.get('output', '')}") from None
+            for line in reversed(res.get("output", "").splitlines()):
+                try:
+                    return dict(_json.loads(line))
+                except Exception:
+                    continue
+            raise RuntimeError(f"Failed to read lines from {remote_path}") from None
+
+    def fs_gcs_put(
+        self,
+        remote_path: str,
+        create_url: str,
+        *,
+        content_type: str = "application/octet-stream",
+        timeout: float = 300.0,
+    ) -> dict[str, Any]:
+        """Stream a remote file directly from worker disk to a presigned GCS upload URL."""
+        if not isinstance(remote_path, str) or not remote_path.strip():
+            raise ValueError("remote_path must be a non-empty string.")
+        if not isinstance(create_url, str) or not create_url.strip():
+            raise ValueError("create_url must be a non-empty HTTPS URL.")
+        clean_url = create_url.strip()
+        if any(ch in clean_url for ch in ("\r", "\n", "\x00", " ", "\t", "\\")) or any(
+            ord(c) < 0x20 or ord(c) == 0x7F for c in clean_url
+        ):
+            raise ValueError("Refused presigned URL containing backslash, control characters, or whitespace.")
+        parsed = urllib.parse.urlsplit(clean_url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        valid_dns = bool(
+            re.fullmatch(
+                r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*",
+                host,
+            )
+        )
+        if (
+            parsed.scheme.lower() != "https"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in (None, 443)
+            or not valid_dns
+            or not (host == "storage.googleapis.com" or host.endswith(".googleapis.com"))
+        ):
+            raise ValueError(
+                "Refused unsafe presigned URL: only https://storage.googleapis.com or https://*.googleapis.com (port 443) is allowed."
+            )
+        try:
+            return self._request(
+                "POST",
+                "/fs/gcs_put",
+                json_body={
+                    "remote_path": remote_path,
+                    "create_url": create_url.strip(),
+                    "content_type": content_type,
+                },
+                timeout=float(timeout),
+            ).json()
+        except Exception as exc:
+            raw_msg = str(exc)
+            if "HTTP 404" in raw_msg and "Remote path not found" not in raw_msg and "File not found" not in raw_msg:
+                raise RuntimeError(
+                    "Worker does not support brokered GCS upload (/fs/gcs_put HTTP 404). "
+                    "Restart worker with kgsh v1.2.0+."
+                ) from None
+            safe_msg = _scrub_secret_values(raw_msg, [create_url.strip(), parsed.query])
+            raise RuntimeError(safe_msg) from None
+
+    def forward_request(
+        self,
+        remote_port: int,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+        *,
+        timeout: float = 35.0,
+    ) -> dict[str, Any]:
+        """Proxy a single loopback HTTP request to `127.0.0.1:<remote_port>` on the remote worker."""
+        if isinstance(remote_port, bool) or not isinstance(remote_port, int):
+            raise ValueError(f"Invalid remote_port: {remote_port!r}")
+        if not (1024 <= remote_port <= 65535) or remote_port == 8765:
+            raise ValueError(
+                f"Invalid remote_port {remote_port}: must be in 1024..65535 and != 8765."
+            )
+        method_clean = str(method or "GET").strip().upper()
+        if method_clean not in {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}:
+            raise ValueError(f"Unsupported HTTP method for forward_request: {method!r}")
+        req_path = str(path or "/")
+        if not req_path.startswith("/") or req_path.startswith("//"):
+            raise ValueError(f"Invalid forward path: {path!r}")
+        raw_body = bytes(body) if body else b""
+        body_b64 = base64.b64encode(raw_body).decode("ascii") if raw_body else ""
+        try:
+            data = self._request(
+                "POST",
+                "/forward/proxy",
+                json_body={
+                    "port": remote_port,
+                    "method": method_clean,
+                    "path": req_path,
+                    "headers": dict(headers or {}),
+                    "body_b64": body_b64,
+                },
+                timeout=float(timeout),
+            ).json()
+        except RuntimeError as exc:
+            if "HTTP 404" in str(exc):
+                raise RuntimeError(
+                    "Worker does not support /forward/proxy (HTTP 404). Restart worker with kgsh v1.2.0+."
+                ) from None
+            raise
+        resp_b64 = str(data.get("body_b64") or "")
+        resp_body = base64.b64decode(resp_b64.encode("ascii")) if resp_b64 else b""
+        hdrs_dict = dict(data.get("headers") or {})
+        raw_hdr_list = data.get("headers_list")
+        if isinstance(raw_hdr_list, list):
+            hdrs_list = [(str(k), str(v)) for k, v in raw_hdr_list if isinstance(k, str)]
+        else:
+            hdrs_list = [(str(k), str(v)) for k, v in hdrs_dict.items()]
+        return {
+            "status": int(data.get("status", 502)),
+            "headers": hdrs_dict,
+            "headers_list": hdrs_list,
+            "body": resp_body,
+        }
+
+    def clean_cache(
+        self,
+        *,
+        max_log_age_sec: float = 3600.0,
+        clear_old_logs: bool = True,
+    ) -> dict[str, Any]:
+        """Clear `/tmp/kgsh_cache` (pip/hf/torch) and old finished logs on the remote worker."""
+        try:
+            return self._request(
+                "POST",
+                "/fs/clean_cache",
+                json_body={
+                    "max_log_age_sec": float(max_log_age_sec),
+                    "clear_old_logs": bool(clear_old_logs),
+                },
+                timeout=30.0,
+            ).json()
+        except RuntimeError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+            import json as _json
+
+            py = (
+                "python3 -c \"import json,os,pathlib,shutil; "
+                "c=pathlib.Path('/tmp/kgsh_cache'); freed=0; cnt=0\n"
+                "if c.is_dir() and not c.is_symlink():\n"
+                " for p in list(c.iterdir()):\n"
+                "  if p.is_symlink(): p.unlink(missing_ok=True); cnt+=1; continue\n"
+                "  if p.is_dir():\n"
+                "   for dp,_,fns in os.walk(p):\n"
+                "    for fn in fns:\n"
+                "     try: freed+=(pathlib.Path(dp)/fn).lstat().st_size\n"
+                "     except OSError: pass\n"
+                "   shutil.rmtree(p,ignore_errors=True); cnt+=1\n"
+                "  else:\n"
+                "   try: freed+=p.lstat().st_size; p.unlink(missing_ok=True); cnt+=1\n"
+                "   except OSError: pass\n"
+                "for sub in ('pip','hf','torch'): (c/sub).mkdir(parents=True,exist_ok=True)\n"
+                "print(json.dumps({'ok':True,'freed_bytes':freed,'freed_mb':round(freed/1048576,2),'removed_entries':cnt,'cleaned_logs':0,'cache_dir':str(c)}))\""
+            )
+            res = self.term_exec(py, timeout_sec=30.0)
+            if int(res.get("exit_code", 1)) != 0:
+                raise RuntimeError(f"Remote clean_cache failed: {res.get('output', '')}") from None
+            for line in reversed(res.get("output", "").splitlines()):
+                try:
+                    return dict(_json.loads(line))
+                except Exception:
+                    continue
+            return {
+                "ok": True,
+                "freed_bytes": 0,
+                "freed_mb": 0.0,
+                "removed_entries": 0,
+                "cleaned_logs": 0,
+                "cache_dir": "/tmp/kgsh_cache",
+            }

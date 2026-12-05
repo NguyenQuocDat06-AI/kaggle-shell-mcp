@@ -9,20 +9,26 @@ from __future__ import annotations
 
 import base64
 import csv
+import difflib
 import errno
 import fcntl
 import fnmatch
 import gzip
 import hashlib
 import hmac
+import http.client
 import io
+import ipaddress
 import json
+import math
 import os
 import pty
 import re
 import select
 import shutil
 import signal
+import socket
+import ssl
 import stat
 import struct
 import subprocess
@@ -45,9 +51,12 @@ CFG = json.loads(base64.b64decode(BOOTSTRAP_CONFIG_B64.encode("ascii")).decode("
 SESSION_ID: str = CFG["session_id"]
 WORKER_TOKEN: str = CFG["worker_token"]
 ATTACHED: bool = bool(CFG.get("attached", False))
+TRANSPORT: str = str(CFG.get("transport", "cloudflare") or "cloudflare").strip().lower()
+ZERO_SECRET: bool = bool(CFG.get("zero_secret", False))
+DUMBPIPE_URL: str = str(CFG.get("dumbpipe_url", "") or "").strip()
 KAGGLE_USERNAME: str = str(CFG.get("kaggle_username", ""))
-KAGGLE_SECRET: str = str(CFG.get("kaggle_secret", ""))
-STATE_DATASET_REF: str = str(CFG.get("state_dataset_ref", ""))
+KAGGLE_SECRET: str = "" if ZERO_SECRET else str(CFG.get("kaggle_secret", ""))
+STATE_DATASET_REF: str = "" if ZERO_SECRET else str(CFG.get("state_dataset_ref", ""))
 TS_AUTHKEY: str = str(CFG.get("ts_authkey", ""))
 TS_HOSTNAME: str = str(CFG.get("ts_hostname", "kaggle-mcp-worker"))
 IDLE_TIMEOUT_SEC: int = int(CFG.get("idle_timeout_sec", 0))
@@ -58,8 +67,14 @@ RPC_PORT: int = int(CFG.get("rpc_port", 8765))
 WORKING_DIR = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path.cwd()
 LOG_DIR = WORKING_DIR / "mcp_logs"
 TMP_DIR = Path("/tmp/kaggle_mcp_runtime")
+CACHE_DIR = Path("/tmp/kgsh_cache")
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 TMP_DIR.mkdir(parents=True, exist_ok=True)
+for _sub in ("pip", "hf", "torch"):
+    try:
+        (CACHE_DIR / _sub).mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
 
 START_MONO = time.monotonic()
 START_WALL = time.time()
@@ -238,6 +253,155 @@ def query_disk_gb(path: Path) -> dict:
         return {"used_gb": 0.0, "free_gb": 0.0, "total_gb": 0.0}
 
 
+def compute_disk_pct(disk_info: dict) -> float:
+    try:
+        used = float(disk_info.get("used_gb") or 0.0)
+        total = float(disk_info.get("total_gb") or 0.0)
+        if total > 0.0 and math.isfinite(used) and math.isfinite(total):
+            return round(max(0.0, min(100.0, (used / total) * 100.0)), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _read_proc_meminfo_bytes(meminfo_path: Path = Path("/proc/meminfo")) -> tuple[int, int]:
+    """Return (mem_total_bytes, mem_available_bytes) from /proc/meminfo, or (0, 0)."""
+    total_kb = 0
+    avail_kb = 0
+    try:
+        for line in meminfo_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                total_kb = int(line.split(":", 1)[1].strip().split()[0])
+            elif line.startswith("MemAvailable:"):
+                avail_kb = int(line.split(":", 1)[1].strip().split()[0])
+    except Exception:
+        return 0, 0
+    return max(0, total_kb * 1024), max(0, avail_kb * 1024)
+
+
+def query_cgroup_ram(
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    meminfo_path: Path = Path("/proc/meminfo"),
+) -> dict:
+    """Read cgroup v2/v1 memory pressure with safe fallback to /proc/meminfo (always finite 0..100%)."""
+    mem_total, mem_avail = _read_proc_meminfo_bytes(meminfo_path)
+    meminfo_used = max(0, mem_total - mem_avail) if mem_total > 0 else 0
+    unlimited_sentinel = 1 << 60  # cgroup v1 unlimited limit (~9e18)
+
+    def _meminfo_fallback(source: str = "proc_meminfo") -> dict:
+        if mem_total > 0:
+            pct = round(max(0.0, min(100.0, (meminfo_used / mem_total) * 100.0)), 1)
+            return {
+                "used_bytes": meminfo_used,
+                "limit_bytes": mem_total,
+                "pct": pct if math.isfinite(pct) else 0.0,
+                "source": source,
+            }
+        return {"used_bytes": 0, "limit_bytes": 0, "pct": 0.0, "source": "unavailable"}
+
+    # 1. Cgroup v2
+    v2_cur = cgroup_root / "memory.current"
+    v2_max = cgroup_root / "memory.max"
+    if v2_cur.is_file() and v2_max.is_file():
+        try:
+            used_b = int(v2_cur.read_text(encoding="utf-8").strip())
+            raw_max = v2_max.read_text(encoding="utf-8").strip().lower()
+            if raw_max == "max":
+                return _meminfo_fallback("proc_meminfo")
+            limit_b = int(raw_max)
+            if limit_b <= 0 or limit_b >= unlimited_sentinel:
+                return _meminfo_fallback("proc_meminfo")
+            eff_limit = min(limit_b, mem_total) if mem_total > 0 else limit_b
+            pct = round(max(0.0, min(100.0, (used_b / eff_limit) * 100.0)), 1)
+            return {
+                "used_bytes": max(0, used_b),
+                "limit_bytes": eff_limit,
+                "pct": pct if math.isfinite(pct) else 0.0,
+                "source": "cgroup_v2",
+            }
+        except Exception:
+            pass
+
+    # 2. Cgroup v1
+    v1_cur = cgroup_root / "memory" / "memory.usage_in_bytes"
+    v1_max = cgroup_root / "memory" / "memory.limit_in_bytes"
+    if v1_cur.is_file() and v1_max.is_file():
+        try:
+            used_b = int(v1_cur.read_text(encoding="utf-8").strip())
+            limit_b = int(v1_max.read_text(encoding="utf-8").strip())
+            if limit_b <= 0 or limit_b >= unlimited_sentinel:
+                return _meminfo_fallback("proc_meminfo")
+            eff_limit = min(limit_b, mem_total) if mem_total > 0 else limit_b
+            pct = round(max(0.0, min(100.0, (used_b / eff_limit) * 100.0)), 1)
+            return {
+                "used_bytes": max(0, used_b),
+                "limit_bytes": eff_limit,
+                "pct": pct if math.isfinite(pct) else 0.0,
+                "source": "cgroup_v1",
+            }
+        except Exception:
+            pass
+
+    return _meminfo_fallback("proc_meminfo")
+
+
+def classify_job_failure(
+    exit_code: int | None,
+    log_tail: str = "",
+    *,
+    cgroup_ram_pct: float = 0.0,
+    disk_working_pct: float = 0.0,
+    killed_by_user: bool = False,
+) -> dict | None:
+    """Classify non-zero job failures into actionable OOM/Disk diagnostic objects."""
+    if exit_code is None or exit_code == 0 or killed_by_user:
+        return None
+    tail = str(log_tail or "")
+    if re.search(
+        r"(?:CUDA out of memory|torch\.OutOfMemoryError|OutOfMemoryError:\s*CUDA|"
+        r"CUBLAS_STATUS_ALLOC_FAILED|HIP out of memory|CUDA error:\s*out of memory)",
+        tail,
+        re.IGNORECASE,
+    ):
+        return {
+            "code": "CUDA_VRAM_OOM",
+            "severity": "critical",
+            "message": (
+                "CUDA GPU VRAM exhausted (OutOfMemoryError). Reduce batch size, "
+                "enable gradient checkpointing, or use mixed precision."
+            ),
+        }
+    if disk_working_pct >= 98.0 or re.search(
+        r"(?:No space left on device|\[Errno 28\]|\bENOSPC\b)",
+        tail,
+        re.IGNORECASE,
+    ):
+        return {
+            "code": "WORKING_DISK_FULL",
+            "severity": "critical",
+            "message": (
+                f"/kaggle/working disk full ({disk_working_pct:.1f}%). "
+                "Run `kgsh clean` or delete large intermediate checkpoints."
+            ),
+        }
+    if (
+        exit_code in {137, -9}
+        and (
+            cgroup_ram_pct >= 80.0
+            or re.search(r"(?:\bKilled\b|Out of memory|oom-killer|Cannot allocate memory)", tail, re.IGNORECASE)
+        )
+    ) or re.search(r"(?:\bMemoryError\b|Cannot allocate memory|oom-killer)", tail, re.IGNORECASE):
+        return {
+            "code": "HOST_RAM_OOM",
+            "severity": "critical",
+            "message": (
+                f"Process killed by host RAM OOM (exit={exit_code}, cgroup RAM={cgroup_ram_pct:.1f}%). "
+                "Reduce DataLoader num_workers or in-RAM dataset caching."
+            ),
+        }
+    return None
+
+
 _SCRUBBED_SECRET_ENV_KEYS = ("KAGGLE_API_TOKEN", "KAGGLE_KEY", "TS_AUTHKEY")
 _PUBLISH_LOCK = threading.Lock()
 
@@ -395,10 +559,14 @@ class SecretsVault:
 
 
 def _scrubbed_child_env() -> dict[str, str]:
-    """Return a copy of os.environ with account/tunnel secrets stripped and vault secrets injected."""
+    """Return a copy of os.environ with account/tunnel secrets stripped, /tmp caches set, and vault injected."""
     env = os.environ.copy()
     for k in _SCRUBBED_SECRET_ENV_KEYS:
         env.pop(k, None)
+    # Route pip/HuggingFace/PyTorch caches to /tmp so 19.5 GB /kaggle/working never fills up
+    env.setdefault("PIP_CACHE_DIR", "/tmp/kgsh_cache/pip")
+    env.setdefault("HF_HOME", "/tmp/kgsh_cache/hf")
+    env.setdefault("TORCH_HOME", "/tmp/kgsh_cache/torch")
     st = globals().get("STATE")
     vault = getattr(st, "vault", None) if st is not None else None
     if vault is not None:
@@ -912,6 +1080,8 @@ class JobManager:
                 "started_at": time.time(),
                 "ended_at": None,
                 "log_path": str(log_path),
+                "diagnostics": None,
+                "_killed_by_user": False,
             }
             self._jobs[job_id] = meta
             self._procs[job_id] = proc
@@ -921,7 +1091,7 @@ class JobManager:
 
     @staticmethod
     def _redacted_meta(meta: dict) -> dict:
-        item = dict(meta)
+        item = {k: v for k, v in meta.items() if not k.startswith("_")}
         st = globals().get("STATE")
         vault = getattr(st, "vault", None) if st is not None else None
         if vault is not None and item.get("command"):
@@ -930,6 +1100,10 @@ class JobManager:
 
     def _refresh_locked(self) -> None:
         changed = False
+        classify_fn = globals().get("classify_job_failure")
+        cgroup_fn = globals().get("query_cgroup_ram")
+        disk_fn = globals().get("query_disk_gb")
+        disk_pct_fn = globals().get("compute_disk_pct")
         for job_id, proc in list(self._procs.items()):
             rc = proc.poll()
             meta = self._jobs[job_id]
@@ -944,9 +1118,71 @@ class JobManager:
                         fh.close()
                     except Exception:
                         pass
+                if rc != 0 and callable(classify_fn):
+                    tail_txt = ""
+                    try:
+                        lp = Path(meta["log_path"])
+                        if lp.is_file():
+                            sz = lp.stat().st_size
+                            with open(lp, "rb") as rf:
+                                if sz > 32768:
+                                    rf.seek(sz - 32768)
+                                tail_txt = rf.read(32768).decode("utf-8", errors="replace")
+                    except OSError:
+                        pass
+                    ram_pct = float(cgroup_fn().get("pct", 0.0)) if callable(cgroup_fn) else 0.0
+                    if callable(disk_fn) and callable(disk_pct_fn):
+                        wdir_obj = globals().get("WORKING_DIR", Path("/kaggle/working"))
+                        d_pct = float(disk_pct_fn(disk_fn(wdir_obj)))
+                    else:
+                        d_pct = 0.0
+                    diag = classify_fn(
+                        rc,
+                        tail_txt,
+                        cgroup_ram_pct=ram_pct,
+                        disk_working_pct=d_pct,
+                        killed_by_user=bool(meta.get("_killed_by_user", False)),
+                    )
+                    meta["diagnostics"] = diag
+                    if diag:
+                        st = globals().get("STATE")
+                        ev_bus = getattr(st, "events", None) if st is not None else None
+                        if ev_bus is not None:
+                            ev_bus.push(
+                                caller="worker",
+                                kind="diagnostic",
+                                summary=f"{diag['code']}: {meta['name']} (exit={rc})",
+                                detail=diag.get("message", ""),
+                                exit_code=rc,
+                            )
                 changed = True
         if changed:
             self._persist_index()
+
+    def latest_failure_diagnostic(self) -> dict | None:
+        with self._lock:
+            self._refresh_locked()
+            failed = [
+                m
+                for m in self._jobs.values()
+                if m.get("status") == "failed" and isinstance(m.get("diagnostics"), dict)
+            ]
+            if not failed:
+                return None
+            newest = max(failed, key=lambda m: float(m.get("ended_at") or 0.0))
+            return dict(newest["diagnostics"])
+
+    def active_log_paths(self) -> set[Path]:
+        with self._lock:
+            self._refresh_locked()
+            out: set[Path] = set()
+            for m in self._jobs.values():
+                if m.get("status") == "running" and m.get("log_path"):
+                    try:
+                        out.add(Path(m["log_path"]).resolve())
+                    except OSError:
+                        pass
+            return out
 
     def _persist_index(self) -> None:
         try:
@@ -1066,6 +1302,7 @@ class JobManager:
             self._refresh_locked()
             if job_id not in self._jobs:
                 raise KeyError(f"Unknown job_id: {job_id}")
+            self._jobs[job_id]["_killed_by_user"] = True
             proc = self._procs.get(job_id)
             if proc and proc.poll() is None:
                 try:
@@ -1188,11 +1425,30 @@ class IdempotencyRegistry:
 
 
 class UploadConflictError(Exception):
-    """Raised on out-of-order, parameter-mismatched, or conflicting upload chunks (HTTP 409)."""
+    """Raised on out-of-order, parameter-mismatched, or conflicting upload/patch ops (HTTP 409)."""
 
-    def __init__(self, message: str, *, expected_chunk_index: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        expected_chunk_index: int | None = None,
+        current_sha256: str | None = None,
+        expected_sha256: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.expected_chunk_index = expected_chunk_index
+        self.current_sha256 = current_sha256
+        self.expected_sha256 = expected_sha256
+
+
+class PatchConflictError(UploadConflictError):
+    """Raised when POST /fs/patch_text detects a stale expected_sha256 (HTTP 409 Conflict)."""
+
+
+class TooManyRequestsError(Exception):
+    """Raised when a bounded concurrency guard (e.g. /forward/proxy) is saturated (HTTP 429)."""
+
+    _http_status = 429
 
 
 class PayloadTooLargeError(Exception):
@@ -1938,6 +2194,10 @@ class WorkerState:
         self.last_rpc_mono = time.monotonic()
         self.tunnel_url = ""
         self.ts_url = ""
+        self.iroh_ticket = ""
+        self.first_rpc_received = False
+        self._ram_brake_event_mono = 0.0
+        self._webhook_last_sent: dict[str, float] = {}
         self.kaggle_sdk_ready = False
         self.vault = SecretsVault()
         self.uploads = ChunkUploadManager()
@@ -1960,8 +2220,113 @@ class WorkerState:
 STATE = WorkerState()
 
 
+_HS1_VERSION = b"\x01"
+_HS1_MAX_PT_BYTES = 16 * 1024
+_HS1_LINE_RE = re.compile(r"\[kgsh-hs1\]\s+([A-Za-z0-9_-]+=*)")
+_IROH_TICKET_CMD_RE = re.compile(r"connect-tcp\s+([A-Za-z0-9][A-Za-z0-9_-]{15,4096})")
+_IROH_TICKET_NODE_RE = re.compile(r"\b(node[a-z2-7]{30,4096})\b")
+
+
+def seal_handshake_payload(worker_token: str, payload: dict) -> str:
+    """Encrypt+MAC a JSON handshake payload into `[kgsh-hs1] <urlsafe_b64>` (SHAKE256-CTR + HMAC-SHA256)."""
+    if not isinstance(worker_token, str) or not worker_token:
+        raise ValueError("worker_token must be a non-empty string.")
+    if not isinstance(payload, dict):
+        raise ValueError("Handshake payload must be a JSON object.")
+    pt = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(pt) > _HS1_MAX_PT_BYTES:
+        raise ValueError(f"Handshake payload exceeds {_HS1_MAX_PT_BYTES} byte cap.")
+    nonce = os.urandom(16)
+    tok_b = worker_token.encode("utf-8")
+    enc_key = hmac.new(tok_b, b"kgsh-hs1:enc:" + nonce, hashlib.sha256).digest()
+    mac_key = hmac.new(tok_b, b"kgsh-hs1:mac:" + nonce, hashlib.sha256).digest()
+
+    ks = bytearray()
+    ctr = 0
+    while len(ks) < len(pt):
+        ks.extend(
+            hashlib.shake_256(
+                b"kgsh-hs1:ctr:" + enc_key + nonce + struct.pack(">I", ctr)
+            ).digest(64)
+        )
+        ctr += 1
+    ct = bytes(a ^ b for a, b in zip(pt, ks[: len(pt)], strict=True))
+    tag = hmac.new(mac_key, b"kgsh-hs1:tag:" + _HS1_VERSION + nonce + ct, hashlib.sha256).digest()
+    blob = _HS1_VERSION + nonce + ct + tag
+    return f"[kgsh-hs1] {base64.urlsafe_b64encode(blob).decode('ascii')}"
+
+
+def open_handshake_payload(worker_token: str, text: str) -> dict | None:
+    """Verify-then-decrypt a `[kgsh-hs1] <urlsafe_b64>` line using `worker_token`."""
+    if not isinstance(worker_token, str) or not worker_token:
+        raise ValueError("worker_token must be a non-empty string.")
+    if not isinstance(text, str) or "[kgsh-hs1]" not in text:
+        return None
+    tok_b = worker_token.encode("utf-8")
+    for m in _HS1_LINE_RE.finditer(text):
+        b64_part = m.group(1)
+        pad = (-len(b64_part)) % 4
+        try:
+            blob = base64.urlsafe_b64decode((b64_part + ("=" * pad)).encode("ascii"))
+        except Exception:
+            continue
+        if len(blob) < 49 or len(blob) > (1 + 16 + _HS1_MAX_PT_BYTES + 32):
+            continue
+        if blob[:1] != _HS1_VERSION:
+            continue
+        nonce = blob[1:17]
+        ct = blob[17:-32]
+        tag = blob[-32:]
+        mac_key = hmac.new(tok_b, b"kgsh-hs1:mac:" + nonce, hashlib.sha256).digest()
+        expected_tag = hmac.new(
+            mac_key,
+            b"kgsh-hs1:tag:" + _HS1_VERSION + nonce + ct,
+            hashlib.sha256,
+        ).digest()
+        if not hmac.compare_digest(tag, expected_tag):
+            continue
+        enc_key = hmac.new(tok_b, b"kgsh-hs1:enc:" + nonce, hashlib.sha256).digest()
+        ks = bytearray()
+        ctr = 0
+        while len(ks) < len(ct):
+            ks.extend(
+                hashlib.shake_256(
+                    b"kgsh-hs1:ctr:" + enc_key + nonce + struct.pack(">I", ctr)
+                ).digest(64)
+            )
+            ctr += 1
+        pt = bytes(a ^ b for a, b in zip(ct, ks[: len(ct)], strict=True))
+        try:
+            obj = json.loads(pt.decode("utf-8"))
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def emit_sealed_handshake() -> str:
+    """Seal current worker endpoints into `[kgsh-hs1]` and flush immediately to stdout."""
+    payload = {
+        "session_id": SESSION_ID,
+        "transport": str(globals().get("TRANSPORT", "cloudflare")),
+        "tunnel_url": STATE.tunnel_url,
+        "ts_url": STATE.ts_url,
+        "iroh_ticket": STATE.iroh_ticket,
+        "ts": int(time.time()),
+    }
+    line = seal_handshake_payload(WORKER_TOKEN, payload)
+    print(line, flush=True)
+    return line
+
+
 def ensure_kaggle_sdk_for_publish() -> None:
-    if bool(globals().get("ATTACHED", False)) or STATE.kaggle_sdk_ready:
+    if (
+        bool(globals().get("ATTACHED", False))
+        or bool(globals().get("ZERO_SECRET", False))
+        or not KAGGLE_SECRET
+        or STATE.kaggle_sdk_ready
+    ):
         return
     if KAGGLE_SECRET.startswith("KGAT_"):
         subprocess.run(
@@ -1973,6 +2338,8 @@ def ensure_kaggle_sdk_for_publish() -> None:
 
 def _with_ephemeral_kaggle_auth(fn):
     """Temporarily set Kaggle env vars inside _PUBLISH_LOCK, scrubbing them immediately afterwards."""
+    if bool(globals().get("ZERO_SECRET", False)) or not KAGGLE_SECRET:
+        raise PermissionError("Kaggle API credentials are disabled in zero_secret mode.")
     with _PUBLISH_LOCK:
         ensure_kaggle_sdk_for_publish()
         os.environ["KAGGLE_USERNAME"] = KAGGLE_USERNAME
@@ -1989,8 +2356,16 @@ def _with_ephemeral_kaggle_auth(fn):
 
 
 def publish_state(status: str = "running") -> None:
-    """Publish current tunnel URL and session heartbeat to private Kaggle Dataset."""
-    if bool(globals().get("ATTACHED", False)) or not STATE_DATASET_REF:
+    """Publish current endpoint via sealed `[kgsh-hs1]` (zero_secret) or private Kaggle Dataset."""
+    if bool(globals().get("ATTACHED", False)):
+        return
+    is_zero = bool(globals().get("ZERO_SECRET", False)) or not KAGGLE_SECRET or not STATE_DATASET_REF
+    if is_zero:
+        if status == "running" and (STATE.tunnel_url or STATE.ts_url or STATE.iroh_ticket):
+            try:
+                emit_sealed_handshake()
+            except Exception as exc:
+                print(f"[worker] handshake seal warning: {exc}", flush=True)
         return
     try:
         ds_dir = TMP_DIR / "state_ds"
@@ -2006,8 +2381,10 @@ def publish_state(status: str = "running") -> None:
         state_payload = {
             "session_id": SESSION_ID,
             "status": status,
+            "transport": str(globals().get("TRANSPORT", "cloudflare")),
             "tunnel_url": STATE.tunnel_url,
             "ts_url": STATE.ts_url,
+            "iroh_ticket": STATE.iroh_ticket,
             "started_at": START_WALL,
             "updated_at": time.time(),
             "gpus": query_gpus(),
@@ -2040,6 +2417,78 @@ def publish_state(status: str = "running") -> None:
         print(f"[worker] published state ({status}) -> {STATE_DATASET_REF}", flush=True)
     except Exception as exc:
         print(f"[worker] publish_state error: {exc}", flush=True)
+
+
+def iroh_supervisor() -> None:
+    """Download/run `dumbpipe listen-tcp --host 127.0.0.1:<RPC_PORT>` and emit/publish its ticket."""
+    if bool(globals().get("ATTACHED", False)):
+        return
+    dp_bin = TMP_DIR / "dumbpipe"
+    default_url = (
+        "https://github.com/n0-computer/dumbpipe/releases/latest/download/"
+        "dumbpipe-x86_64-unknown-linux-musl.tar.gz"
+    )
+    dl_url = str(globals().get("DUMBPIPE_URL") or "").strip() or default_url
+    if not dl_url.startswith("https://github.com/n0-computer/dumbpipe/"):
+        dl_url = default_url
+
+    while not SHUTDOWN_EVENT.is_set():
+        if not dp_bin.is_file() or dp_bin.stat().st_size < 100 * 1024:
+            dl_tmp = TMP_DIR / f"dumbpipe.{os.getpid()}.dl"
+            ext_dir = TMP_DIR / f"dumbpipe_ext_{os.getpid()}"
+            try:
+                urllib.request.urlretrieve(dl_url, dl_tmp)
+                if dl_url.endswith((".tar.gz", ".tgz")):
+                    ext_dir.mkdir(parents=True, exist_ok=True)
+                    safe_extract_tar_file(dl_tmp, ext_dir, max_bytes=128 * 1024 * 1024)
+                    found = next((p for p in ext_dir.rglob("dumbpipe") if p.is_file()), None)
+                    if found is None:
+                        raise FileNotFoundError("dumbpipe binary not found in downloaded archive.")
+                    found.chmod(0o755)
+                    os.replace(found, dp_bin)
+                else:
+                    dl_tmp.chmod(0o755)
+                    os.replace(dl_tmp, dp_bin)
+            except Exception as exc:
+                print(f"[worker] dumbpipe download retry warning: {exc}", flush=True)
+                time.sleep(3.0)
+                continue
+            finally:
+                dl_tmp.unlink(missing_ok=True)
+                shutil.rmtree(ext_dir, ignore_errors=True)
+
+        proc = subprocess.Popen(
+            [str(dp_bin), "listen-tcp", "--host", f"127.0.0.1:{RPC_PORT}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if SHUTDOWN_EVENT.is_set():
+                    break
+                m = _IROH_TICKET_CMD_RE.search(line) or _IROH_TICKET_NODE_RE.search(line)
+                if m:
+                    ticket = m.group(1).strip()
+                    if ticket and ticket != STATE.iroh_ticket:
+                        STATE.iroh_ticket = ticket
+                        print("[worker] iroh dumbpipe listener ready", flush=True)
+                        # Always emit sealed [kgsh-hs1] for SSE discovery, and also publish_state if configured
+                        if not bool(globals().get("ZERO_SECRET", False)):
+                            try:
+                                emit_sealed_handshake()
+                            except Exception:
+                                pass
+                        publish_state("running")
+        except Exception as exc:
+            print(f"[worker] dumbpipe stream error: {exc}", flush=True)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+        if not SHUTDOWN_EVENT.is_set():
+            time.sleep(2.0)
 
 
 def start_tailscale_if_configured() -> None:
@@ -2275,6 +2724,907 @@ def _assert_writable_path(raw_path: str, *, allow_root: bool = False) -> Path:
         if target.is_relative_to(root):
             return target
     raise PermissionError(f"Path outside writable sandbox (/kaggle/working, /tmp): {target}")
+
+
+def _assert_strict_writable_file(raw_path: str) -> Path:
+    """Validate path inside writable sandbox AND reject leaf or intermediate symlinks."""
+    raw = str(raw_path or "").strip()
+    if not raw or "\x00" in raw:
+        raise PermissionError("Invalid or empty remote path.")
+    raw_p = Path(raw)
+    if not raw_p.is_absolute():
+        raw_p = Path.cwd() / raw_p
+    if raw_p.is_symlink():
+        raise PermissionError(f"Refused operation on symlink target: {raw_p}")
+    target = _assert_writable_path(str(raw_p), allow_root=False)
+    # Check lexical path components beneath matched root so intermediate symlinks cannot escape
+    for root_raw in (WORKING_DIR, Path("/tmp")):
+        root_res = root_raw.resolve()
+        if not target.is_relative_to(root_res):
+            continue
+        for candidate_root in (root_raw, root_res):
+            try:
+                rel = raw_p.relative_to(candidate_root)
+            except ValueError:
+                continue
+            cur = candidate_root
+            for part in rel.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise PermissionError(f"Refused operation through symlink path: {cur}")
+            break
+        break
+    return target
+
+
+_PATCH_LOCK_GUARD = threading.Lock()
+_PATCH_PATH_LOCKS: dict[str, threading.Lock] = {}
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+MAX_PATCH_FILE_BYTES = 10 * 1024 * 1024
+
+
+def _get_patch_lock(path_key: str) -> threading.Lock:
+    with _PATCH_LOCK_GUARD:
+        lk = _PATCH_PATH_LOCKS.get(path_key)
+        if lk is None:
+            lk = threading.Lock()
+            _PATCH_PATH_LOCKS[path_key] = lk
+        return lk
+
+
+def patch_text_file(
+    raw_path: str,
+    old_text: str,
+    new_text: str,
+    expected_sha256: str,
+    *,
+    replace_all: bool = False,
+    max_bytes: int = MAX_PATCH_FILE_BYTES,
+) -> dict:
+    """Atomically patch UTF-8 file under writable sandbox with mandatory SHA-256 optimistic lock."""
+    if not isinstance(old_text, str) or old_text == "":
+        raise ValueError("old_text must be a non-empty string.")
+    if not isinstance(new_text, str):
+        raise ValueError("new_text must be a string.")
+    if not isinstance(expected_sha256, str) or not _SHA256_HEX_RE.fullmatch(expected_sha256.strip()):
+        raise ValueError(
+            "expected_sha256 is required and must be a 64-character hex SHA-256 digest."
+        )
+    exp_sha = expected_sha256.strip().lower()
+    fp = _assert_strict_writable_file(raw_path)
+
+    with _get_patch_lock(str(fp)):
+        if not fp.exists():
+            raise FileNotFoundError(f"File not found: {fp}")
+        if fp.is_symlink():
+            raise PermissionError(f"Refused to patch symlink target: {fp}")
+        st = os.lstat(fp)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Target path is not a regular file: {fp}")
+        if st.st_size > max_bytes:
+            raise PayloadTooLargeError(
+                f"File {fp.name} ({st.st_size} bytes) exceeds maximum patch size ({max_bytes} bytes)."
+            )
+        raw_bytes = fp.read_bytes()
+        if len(raw_bytes) > max_bytes:
+            raise PayloadTooLargeError(
+                f"File {fp.name} ({len(raw_bytes)} bytes) exceeds maximum patch size ({max_bytes} bytes)."
+            )
+        old_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        if not hmac.compare_digest(old_sha256, exp_sha):
+            raise PatchConflictError(
+                f"SHA-256 conflict on {fp.name}: expected {exp_sha[:12]}..., current {old_sha256[:12]}...",
+                current_sha256=old_sha256,
+                expected_sha256=exp_sha,
+            )
+        try:
+            content = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Target file is not valid UTF-8 text: {fp.name}") from exc
+
+        count = content.count(old_text)
+        if count == 0:
+            raise ValueError("old_text not found in file.")
+        if count > 1 and not replace_all:
+            raise ValueError(
+                f"old_text matched {count} times; pass replace_all=True or include more surrounding context."
+            )
+        updated = content.replace(old_text, new_text) if replace_all else content.replace(old_text, new_text, 1)
+        replacements = count if replace_all else 1
+        updated_bytes = updated.encode("utf-8")
+        new_sha256 = hashlib.sha256(updated_bytes).hexdigest()
+
+        tmp_fp = fp.parent / f".{fp.name}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp_fp, "wb") as wf:
+                wf.write(updated_bytes)
+                wf.flush()
+                os.fsync(wf.fileno())
+            try:
+                shutil.copymode(fp, tmp_fp)
+            except OSError:
+                pass
+            os.replace(tmp_fp, fp)
+        except Exception:
+            tmp_fp.unlink(missing_ok=True)
+            raise
+
+    diff_preview = "".join(
+        difflib.unified_diff(
+            content.splitlines(keepends=True),
+            updated.splitlines(keepends=True),
+            fromfile=f"a/{fp.name}",
+            tofile=f"b/{fp.name}",
+            n=2,
+        )
+    )[:4000]
+    st_obj = globals().get("STATE")
+    vault = getattr(st_obj, "vault", None) if st_obj is not None else None
+    if vault is not None and diff_preview:
+        diff_preview = vault.redact(diff_preview)
+    return {
+        "ok": True,
+        "path": str(fp),
+        "old_sha256": old_sha256,
+        "new_sha256": new_sha256,
+        "replacements": replacements,
+        "diff_preview": diff_preview,
+    }
+
+
+def read_file_lines(
+    raw_path: str,
+    start_line: int = 1,
+    end_line: int = 200,
+    *,
+    max_bytes: int = 262144,
+    max_file_bytes: int = 32 * 1024 * 1024,
+) -> dict:
+    """Read 1-indexed inclusive line slice alongside full-file SHA-256 for atomic patching."""
+    fp = ChunkDownloadManager.assert_readable_path(raw_path)
+    st = fp.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Path is not a regular file: {fp}")
+    if st.st_size > max_file_bytes:
+        raise PayloadTooLargeError(
+            f"File {fp.name} ({st.st_size} bytes) exceeds read_lines size cap ({max_file_bytes} bytes)."
+        )
+    raw = fp.read_bytes()
+    sha256 = hashlib.sha256(raw).hexdigest()
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        log_dir = globals().get("LOG_DIR")
+        st_obj = globals().get("STATE")
+        vault = getattr(st_obj, "vault", None) if st_obj is not None else None
+        if log_dir is not None and vault is not None and fp.resolve().is_relative_to(Path(log_dir).resolve()):
+            text = vault.redact(text)
+    except Exception:
+        pass
+    lines = text.splitlines()
+    total_lines = len(lines)
+    s_line = max(1, int(start_line))
+    e_line = max(s_line, int(end_line))
+    if total_lines == 0 or s_line > total_lines:
+        return {
+            "path": str(fp),
+            "content": "",
+            "sha256": sha256,
+            "total_lines": total_lines,
+            "start_line": s_line,
+            "end_line": 0,
+            "truncated": False,
+        }
+    actual_end = min(e_line, total_lines)
+    joined = "\n".join(lines[s_line - 1 : actual_end])
+    byte_truncated = len(joined) > max_bytes
+    if byte_truncated:
+        joined = joined[:max_bytes]
+    return {
+        "path": str(fp),
+        "content": joined,
+        "sha256": sha256,
+        "total_lines": total_lines,
+        "start_line": s_line,
+        "end_line": actual_end,
+        "truncated": byte_truncated or (actual_end < total_lines),
+    }
+
+
+def build_remote_manifest(
+    raw_path: str = "",
+    *,
+    max_entries: int = 5000,
+    max_sec: float = 5.0,
+    max_file_hash_bytes: int = 16 * 1024 * 1024,
+    max_total_hash_bytes: int = 128 * 1024 * 1024,
+) -> dict:
+    """Walk writable directory skipping symlinks/caches and return bounded `{root, files, truncated}`."""
+    target_str = str(raw_path or "").strip() or str(WORKING_DIR)
+    root = _assert_writable_path(target_str, allow_root=True)
+    if not root.exists():
+        return {"root": str(root), "files": {}, "truncated": False}
+    if not root.is_dir():
+        raise ValueError(f"Manifest target is not a directory: {root}")
+
+    entry_cap = max(1, min(50000, int(max_entries)))
+    deadline = time.monotonic() + max(0.2, min(15.0, float(max_sec)))
+    rt_root = ChunkDownloadManager._runtime_root()
+    skip_dirs = {
+        "__pycache__",
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+
+    files: dict[str, dict] = {}
+    truncated = False
+    total_hashed = 0
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        safe_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            if dname in skip_dirs:
+                continue
+            child = dp / dname
+            try:
+                if child.is_symlink():
+                    continue
+                cres = child.resolve()
+                if cres == rt_root or cres.is_relative_to(rt_root):
+                    continue
+                safe_dirs.append(dname)
+            except OSError:
+                continue
+        dirnames[:] = safe_dirs
+
+        for fname in sorted(filenames):
+            if len(files) >= entry_cap or time.monotonic() >= deadline:
+                truncated = True
+                break
+            fpath = dp / fname
+            try:
+                if fpath.is_symlink():
+                    continue
+                lst = os.lstat(fpath)
+                if not stat.S_ISREG(lst.st_mode):
+                    continue
+                fres = fpath.resolve()
+                if fres == rt_root or fres.is_relative_to(rt_root):
+                    continue
+                sha = ""
+                if lst.st_size <= max_file_hash_bytes and (total_hashed + lst.st_size) <= max_total_hash_bytes:
+                    h = hashlib.sha256()
+                    with open(fpath, "rb") as rf:
+                        while True:
+                            chunk = rf.read(65536)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                    sha = h.hexdigest()
+                    total_hashed += lst.st_size
+                rel_posix = fpath.relative_to(root).as_posix()
+                files[rel_posix] = {
+                    "size": lst.st_size,
+                    "mtime": round(lst.st_mtime, 3),
+                    "sha256": sha,
+                }
+            except OSError:
+                continue
+        if truncated:
+            break
+
+    return {"root": str(root), "files": files, "truncated": truncated}
+
+
+def clean_worker_cache(
+    *,
+    max_log_age_sec: float = 3600.0,
+    clear_old_logs: bool = True,
+) -> dict:
+    """Safely clear `/tmp/kgsh_cache` (never following symlinks) and old finished job logs."""
+    cache_dir = Path(globals().get("CACHE_DIR", Path("/tmp/kgsh_cache")))
+    rt_root = ChunkDownloadManager._runtime_root()
+    freed_bytes = 0
+    removed_entries = 0
+    cleaned_logs = 0
+
+    def _safe_remove_tree_no_symlinks(path_obj: Path) -> tuple[int, int]:
+        """Recursively remove files/dirs without ever following a symlink."""
+        b_freed = 0
+        n_rem = 0
+        try:
+            lst = os.lstat(path_obj)
+        except OSError:
+            return 0, 0
+        if stat.S_ISLNK(lst.st_mode):
+            try:
+                path_obj.unlink()
+                return 0, 1
+            except OSError:
+                return 0, 0
+        if stat.S_ISDIR(lst.st_mode):
+            try:
+                children = list(path_obj.iterdir())
+            except OSError:
+                children = []
+            for ch in children:
+                cb, cn = _safe_remove_tree_no_symlinks(ch)
+                b_freed += cb
+                n_rem += cn
+            try:
+                path_obj.rmdir()
+                n_rem += 1
+            except OSError:
+                pass
+            return b_freed, n_rem
+        try:
+            sz = lst.st_size
+            path_obj.unlink()
+            return sz, 1
+        except OSError:
+            return 0, 0
+
+    if cache_dir.exists() and not cache_dir.is_symlink():
+        c_res = cache_dir.resolve()
+        if c_res != rt_root and not c_res.is_relative_to(rt_root):
+            try:
+                top_items = list(cache_dir.iterdir())
+            except OSError:
+                top_items = []
+            for item in top_items:
+                fb, nr = _safe_remove_tree_no_symlinks(item)
+                freed_bytes += fb
+                removed_entries += nr
+    for sub in ("pip", "hf", "torch"):
+        try:
+            (cache_dir / sub).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+    st_obj = globals().get("STATE")
+    if clear_old_logs:
+        log_dir = Path(globals().get("LOG_DIR", WORKING_DIR / "mcp_logs"))
+        active_logs: set[Path] = set()
+        if st_obj is not None and hasattr(st_obj, "job_mgr"):
+            active_logs = st_obj.job_mgr.active_log_paths()
+        now_wall = time.time()
+        age_threshold = max(0.0, float(max_log_age_sec))
+        if log_dir.is_dir() and not log_dir.is_symlink():
+            for fp in list(log_dir.glob("job_*.log")):
+                try:
+                    if fp.is_symlink():
+                        continue
+                    fres = fp.resolve()
+                    if fres in active_logs:
+                        continue
+                    lst = os.lstat(fp)
+                    if not stat.S_ISREG(lst.st_mode):
+                        continue
+                    if (now_wall - lst.st_mtime) >= age_threshold:
+                        sz = lst.st_size
+                        fp.unlink()
+                        freed_bytes += sz
+                        cleaned_logs += 1
+                except OSError:
+                    continue
+
+    if st_obj is not None:
+        try:
+            st_obj.uploads.cleanup_stale()
+            st_obj.downloads.cleanup_stale()
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "freed_bytes": freed_bytes,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        "removed_entries": removed_entries,
+        "cleaned_logs": cleaned_logs,
+        "cache_dir": str(cache_dir),
+    }
+
+
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+_CGNAT_PREFIX = ipaddress.ip_network("100.64.0.0/10")
+_DNS_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    """Return True strictly for globally routable public IPs (blocks private/loopback/CGNAT/NAT64/mapped)."""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_public_ip(str(ip.ipv4_mapped))
+        if ip in _NAT64_PREFIX:
+            return False
+        if ip.sixtofour is not None and not _is_public_ip(str(ip.sixtofour)):
+            return False
+        if ip.teredo is not None and not _is_public_ip(str(ip.teredo[1])):
+            return False
+    elif isinstance(ip, ipaddress.IPv4Address):
+        if ip in _CGNAT_PREFIX:
+            return False
+    return bool(
+        ip.is_global
+        and not (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        )
+    )
+
+
+def _resolve_and_pin_https_url(
+    url: str,
+    *,
+    allowed_host_check=None,
+) -> tuple[str, str, int, str]:
+    """Validate an HTTPS URL, verify ALL resolved IPs are public, and return (host, pinned_ip, 443, target)."""
+    if not isinstance(url, str) or not url.strip():
+        raise PermissionError("URL must be a non-empty HTTPS string.")
+    clean = url.strip()
+    if any(ch in clean for ch in ("\r", "\n", "\x00", " ", "\t", "\\")) or any(
+        ord(c) < 0x20 or ord(c) == 0x7F for c in clean
+    ):
+        raise PermissionError("URL contains forbidden whitespace, backslash, or control characters.")
+    parsed = urllib.parse.urlsplit(clean)
+    if parsed.scheme.lower() != "https":
+        raise PermissionError("Only https:// URLs are permitted.")
+    if parsed.username is not None or parsed.password is not None:
+        raise PermissionError("URL credentials/userinfo are not permitted.")
+    if parsed.port not in (None, 443):
+        raise PermissionError("Only HTTPS port 443 is permitted.")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host or not _DNS_HOST_RE.fullmatch(host):
+        raise PermissionError("Invalid HTTPS hostname.")
+    try:
+        ipaddress.ip_address(host)
+        raise PermissionError("Raw IP literal URLs are not permitted.")
+    except ValueError:
+        pass
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        raise PermissionError("Local/internal hostnames are not permitted.")
+    if allowed_host_check is not None and not allowed_host_check(host):
+        raise PermissionError(f"Hostname is not in allowed domain set: {host}")
+
+    try:
+        addr_infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise PermissionError(f"DNS resolution failed for host {host}") from exc
+    resolved_ips: list[str] = []
+    for info in addr_infos:
+        ip_s = str(info[4][0]).split("%", 1)[0]
+        if ip_s not in resolved_ips:
+            resolved_ips.append(ip_s)
+    if not resolved_ips:
+        raise PermissionError(f"No IP addresses resolved for host {host}")
+    for ip_s in resolved_ips:
+        if not _is_public_ip(ip_s):
+            raise PermissionError("Refused non-public IP address (SSRF protection).")
+
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    return host, resolved_ips[0], 443, target
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinning TCP connect to a pre-verified IP while validating TLS SNI for `sni_host`."""
+
+    def __init__(
+        self,
+        pinned_ip: str,
+        sni_host: str,
+        port: int = 443,
+        *,
+        timeout: float = 30.0,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        self._pinned_ip = pinned_ip
+        self._sni_host = sni_host
+        ctx = context or ssl.create_default_context()
+        super().__init__(sni_host, port=port, timeout=timeout, context=ctx)
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_host)
+
+
+def _is_allowed_gcs_host(host: str) -> bool:
+    return host == "storage.googleapis.com" or host.endswith(".googleapis.com")
+
+
+def stream_file_to_gcs(
+    raw_path: str,
+    create_url: str,
+    *,
+    content_type: str = "application/octet-stream",
+    timeout: float = 120.0,
+) -> dict:
+    """Stream a sandbox file directly from disk to a verified presigned GCS URL (zero RAM buffer, no redirects)."""
+    fp = _assert_strict_writable_file(raw_path)
+    if not fp.exists():
+        raise FileNotFoundError(f"Remote path not found: {fp}")
+    lst = os.lstat(fp)
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError(f"Remote path is not a regular file: {fp}")
+    file_size = lst.st_size
+
+    ct = str(content_type or "application/octet-stream").strip()
+    if any(ch in ct for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid content_type header.")
+
+    host, pinned_ip, port, target = _resolve_and_pin_https_url(
+        create_url,
+        allowed_host_check=_is_allowed_gcs_host,
+    )
+
+    hasher = hashlib.sha256()
+    bytes_sent = 0
+    conn_cls = globals().get("_PinnedHTTPSConnection", _PinnedHTTPSConnection)
+    conn = conn_cls(pinned_ip, host, port, timeout=max(5.0, min(300.0, float(timeout))))
+    try:
+        conn.putrequest("PUT", target, skip_host=True)
+        conn.putheader("Host", host)
+        conn.putheader("Content-Length", str(file_size))
+        conn.putheader("Content-Type", ct)
+        conn.putheader("Connection", "close")
+        conn.endheaders()
+        with open(fp, "rb") as rf:
+            while True:
+                chunk = rf.read(262144)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                conn.send(chunk)
+                bytes_sent += len(chunk)
+        resp = conn.getresponse()
+        resp.read(1024)
+        status_code = int(resp.status)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    if 300 <= status_code < 400:
+        raise PermissionError(
+            f"Refused HTTP {status_code} redirect from presigned GCS upload endpoint (host={host})."
+        )
+    if not (200 <= status_code < 300):
+        raise RuntimeError(f"GCS upload failed with HTTP {status_code} (host={host}).")
+    return {
+        "ok": True,
+        "remote_path": str(fp),
+        "bytes_uploaded": bytes_sent,
+        "sha256": hasher.hexdigest(),
+        "status_code": status_code,
+    }
+
+
+_FORWARD_PROXY_SEM = threading.BoundedSemaphore(16)
+_FORWARD_ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
+_HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+    }
+)
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+MAX_FORWARD_BODY_BYTES = 16 * 1024 * 1024
+
+
+def proxy_loopback_http(
+    port: int,
+    method: str,
+    path: str,
+    headers: dict | None = None,
+    body_b64: str = "",
+    *,
+    timeout: float = 30.0,
+) -> dict:
+    """Strictly proxy a single HTTP request to `127.0.0.1:<port>` with SSRF, CRLF, concurrency & size guards."""
+    rpc_port = int(globals().get("RPC_PORT", 8765))
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise ValueError(f"Invalid port: {port!r}")
+    if not (1024 <= port <= 65535) or port == rpc_port:
+        raise PermissionError(
+            f"Refused forward proxy to disallowed port {port} (must be 1024..65535 and != {rpc_port})."
+        )
+    method_clean = str(method or "GET").strip().upper()
+    if method_clean not in _FORWARD_ALLOWED_METHODS:
+        raise ValueError(f"Unsupported HTTP method for forward proxy: {method!r}")
+
+    req_path = str(path if path is not None else "/")
+    if (
+        not req_path.startswith("/")
+        or req_path.startswith("//")
+        or len(req_path) > 8192
+        or any(ch in req_path for ch in (" ", "\t", "\r", "\n", "\x00"))
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in req_path)
+    ):
+        raise ValueError("Invalid forward proxy request path.")
+
+    if headers is not None and not isinstance(headers, dict):
+        raise ValueError("headers must be a JSON object.")
+    conn_listed: set[str] = set()
+    for hk, hv in (headers or {}).items():
+        if not isinstance(hk, str) or not isinstance(hv, str):
+            raise ValueError("Header names and values must be strings.")
+        if not _HEADER_NAME_RE.fullmatch(hk):
+            raise ValueError(f"Invalid HTTP header name: {hk!r}")
+        if any(ch in hv for ch in ("\r", "\n", "\x00")) or any(
+            ord(c) < 0x20 or ord(c) == 0x7F for c in hv
+        ):
+            raise ValueError(f"Forbidden control character in header {hk!r}.")
+        if hk.lower() == "connection":
+            for tok in hv.split(","):
+                t = tok.strip().lower()
+                if t:
+                    conn_listed.add(t)
+
+    clean_req_headers: dict[str, str] = {}
+    for hk, hv in (headers or {}).items():
+        low = hk.lower()
+        if low in _HOP_BY_HOP_HEADERS or low in conn_listed or low == "content-length":
+            continue
+        clean_req_headers[hk] = hv
+    clean_req_headers["Host"] = f"127.0.0.1:{port}"
+    clean_req_headers["Connection"] = "close"
+
+    raw_body = b""
+    if body_b64:
+        if not isinstance(body_b64, str):
+            raise ValueError("body_b64 must be a base64 string.")
+        max_b64_len = ((MAX_FORWARD_BODY_BYTES * 4) // 3) + 16
+        if len(body_b64) > max_b64_len:
+            raise PayloadTooLargeError(
+                f"Forward request body exceeds maximum limit ({MAX_FORWARD_BODY_BYTES} bytes)."
+            )
+        try:
+            raw_body = base64.b64decode(body_b64.encode("ascii"), validate=True)
+        except Exception as exc:
+            raise ValueError("Invalid base64 encoding in body_b64.") from exc
+        if len(raw_body) > MAX_FORWARD_BODY_BYTES:
+            raise PayloadTooLargeError(
+                f"Forward request body exceeds maximum limit ({MAX_FORWARD_BODY_BYTES} bytes)."
+            )
+    if raw_body:
+        clean_req_headers["Content-Length"] = str(len(raw_body))
+
+    sem = globals().get("_FORWARD_PROXY_SEM", _FORWARD_PROXY_SEM)
+    if not sem.acquire(timeout=0.5):
+        raise TooManyRequestsError("Forward proxy concurrency limit (16) reached.")
+    try:
+        conn = http.client.HTTPConnection(
+            "127.0.0.1",
+            port,
+            timeout=max(1.0, min(60.0, float(timeout))),
+        )
+        try:
+            conn.request(method_clean, req_path, body=raw_body or None, headers=clean_req_headers)
+            resp = conn.getresponse()
+            resp_conn_listed: set[str] = set()
+            raw_resp_hdrs = resp.getheaders()
+            for hk, hv in raw_resp_hdrs:
+                if hk.lower() == "connection":
+                    for tok in hv.split(","):
+                        t = tok.strip().lower()
+                        if t:
+                            resp_conn_listed.add(t)
+
+            resp_headers_list: list[list[str]] = []
+            resp_headers_dict: dict[str, str] = {}
+            for hk, hv in raw_resp_hdrs:
+                low = hk.lower()
+                if low in _HOP_BY_HOP_HEADERS or low in resp_conn_listed:
+                    continue
+                if any(ch in hk or ch in hv for ch in ("\r", "\n", "\x00")):
+                    continue
+                resp_headers_list.append([hk, hv])
+                if hk in resp_headers_dict and low != "set-cookie":
+                    resp_headers_dict[hk] = f"{resp_headers_dict[hk]}, {hv}"
+                else:
+                    resp_headers_dict[hk] = hv
+
+            resp_buf = bytearray()
+            if method_clean != "HEAD":
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    if len(resp_buf) + len(chunk) > MAX_FORWARD_BODY_BYTES:
+                        raise PayloadTooLargeError(
+                            f"Proxied response exceeds maximum size ({MAX_FORWARD_BODY_BYTES} bytes)."
+                        )
+                    resp_buf.extend(chunk)
+            status_code = int(resp.status)
+        except (OSError, http.client.HTTPException) as exc:
+            err_msg = f"Loopback upstream 127.0.0.1:{port} unreachable ({type(exc).__name__})."
+            return {
+                "ok": False,
+                "status": 502,
+                "headers": {"Content-Type": "text/plain; charset=utf-8"},
+                "headers_list": [["Content-Type", "text/plain; charset=utf-8"]],
+                "body_b64": base64.b64encode(err_msg.encode("utf-8")).decode("ascii"),
+            }
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    finally:
+        sem.release()
+
+    return {
+        "ok": True,
+        "status": status_code,
+        "headers": resp_headers_dict,
+        "headers_list": resp_headers_list,
+        "body_b64": base64.b64encode(bytes(resp_buf)).decode("ascii") if resp_buf else "",
+    }
+
+
+def dispatch_webhook_if_configured(
+    code: str,
+    payload: dict,
+    *,
+    cooldown_sec: float = 300.0,
+) -> bool:
+    """Optionally send a JSON alert to `KGSH_WEBHOOK_URL` from SecretsVault (strict HTTPS public host, never logged)."""
+    st_obj = globals().get("STATE")
+    if st_obj is None:
+        return False
+    vault = getattr(st_obj, "vault", None)
+    if vault is None:
+        return False
+    webhook_url = vault.snapshot().get("KGSH_WEBHOOK_URL", "").strip()
+    if not webhook_url:
+        return False
+
+    now_mono = time.monotonic()
+    with st_obj.lock:
+        last_map = getattr(st_obj, "_webhook_last_sent", None)
+        if last_map is None:
+            last_map = {}
+            st_obj._webhook_last_sent = last_map
+        last_t = float(last_map.get(code, 0.0))
+        if last_t > 0.0 and (now_mono - last_t) < max(1.0, float(cooldown_sec)):
+            return False
+
+    try:
+        host, pinned_ip, port, target = _resolve_and_pin_https_url(webhook_url)
+    except Exception:
+        return False
+
+    with st_obj.lock:
+        st_obj._webhook_last_sent[code] = now_mono
+
+    body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    conn_cls = globals().get("_PinnedHTTPSConnection", _PinnedHTTPSConnection)
+
+    def _send_bg() -> None:
+        conn = None
+        try:
+            conn = conn_cls(pinned_ip, host, port, timeout=5.0)
+            conn.putrequest("POST", target, skip_host=True)
+            conn.putheader("Host", host)
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(body_bytes)))
+            conn.putheader("Connection", "close")
+            conn.endheaders()
+            conn.send(body_bytes)
+            resp = conn.getresponse()
+            resp.read(256)
+        except Exception:
+            # Never log webhook_url or exception details that could contain it
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    threading.Thread(target=_send_bg, daemon=True).start()
+    return True
+
+
+def evaluate_telemetry_and_brake(
+    cgroup_ram_pct: float,
+    disk_working_pct: float,
+    *,
+    event_cooldown_sec: float = 60.0,
+    webhook_cooldown_sec: float = 300.0,
+) -> dict | None:
+    """Evaluate RAM/disk pressure, trigger 88% RAM brake event/webhook, and return active diagnostic."""
+    ram_pct = float(cgroup_ram_pct) if math.isfinite(float(cgroup_ram_pct)) else 0.0
+    disk_pct = float(disk_working_pct) if math.isfinite(float(disk_working_pct)) else 0.0
+    st_obj = globals().get("STATE")
+
+    if ram_pct >= 88.0:
+        sev = "critical" if ram_pct >= 95.0 else "warning"
+        msg = (
+            f"Host cgroup RAM at {ram_pct:.1f}% (>=88% brake threshold). "
+            "Save checkpoints or reduce worker/RAM usage to avoid SIGKILL OOM."
+        )
+        diag_ram = {"code": "RAM_BRAKE_WARNING", "severity": sev, "message": msg}
+        if st_obj is not None:
+            now_mono = time.monotonic()
+            emit_ev = False
+            with st_obj.lock:
+                last_ev = float(getattr(st_obj, "_ram_brake_event_mono", 0.0))
+                if last_ev <= 0.0 or (now_mono - last_ev) >= max(1.0, float(event_cooldown_sec)):
+                    st_obj._ram_brake_event_mono = now_mono
+                    emit_ev = True
+            if emit_ev and hasattr(st_obj, "events"):
+                st_obj.events.push(
+                    caller="worker",
+                    kind="ram_brake",
+                    summary=f"RAM_BRAKE_WARNING: cgroup RAM {ram_pct:.1f}% (>=88%)",
+                    detail=msg,
+                )
+            dispatch_fn = globals().get("dispatch_webhook_if_configured")
+            if callable(dispatch_fn):
+                dispatch_fn(
+                    "RAM_BRAKE_WARNING",
+                    {
+                        "event": "RAM_BRAKE_WARNING",
+                        "content": f"[kgsh] RAM_BRAKE_WARNING ({ram_pct:.1f}%) on session {globals().get('SESSION_ID', '')}",
+                        "text": f"[kgsh] RAM_BRAKE_WARNING ({ram_pct:.1f}%) on session {globals().get('SESSION_ID', '')}",
+                        "session_id": str(globals().get("SESSION_ID", "")),
+                        "cgroup_ram_pct": ram_pct,
+                        "disk_working_pct": disk_pct,
+                        "diagnostics": diag_ram,
+                        "ts": int(time.time()),
+                    },
+                    cooldown_sec=webhook_cooldown_sec,
+                )
+        if disk_pct < 98.0:
+            return diag_ram
+
+    if disk_pct >= 98.0:
+        return {
+            "code": "WORKING_DISK_FULL",
+            "severity": "critical",
+            "message": (
+                f"/kaggle/working disk critically full ({disk_pct:.1f}%). "
+                "Run `kgsh clean` or remove large files immediately."
+            ),
+        }
+    if disk_pct >= 85.0:
+        return {
+            "code": "DISK_HIGH_WARNING",
+            "severity": "warning",
+            "message": (
+                f"/kaggle/working disk usage at {disk_pct:.1f}% (>=85%). "
+                "Run `kgsh clean` or prune old checkpoints."
+            ),
+        }
+    if st_obj is not None and hasattr(st_obj, "job_mgr") and hasattr(st_obj.job_mgr, "latest_failure_diagnostic"):
+        return st_obj.job_mgr.latest_failure_diagnostic()
+    return None
 
 
 def compute_disk_usage(root_path: Path, max_sec: float = 3.0, max_entries: int = 20000) -> dict:
@@ -2709,6 +4059,8 @@ class WorkerHandler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(auth, expected):
             self._send_json(401, {"error": "Unauthorized"})
             return False
+        if hasattr(STATE, "first_rpc_received"):
+            STATE.first_rpc_received = True
         if touch_idle:
             STATE.touch_rpc()
         return True
@@ -2730,27 +4082,53 @@ class WorkerHandler(BaseHTTPRequestHandler):
                     cpu_pct = round(min(100.0, (os.getloadavg()[0] / cores) * 100.0), 1)
                 except Exception:
                     cpu_pct = 0.0
+                ram_info = query_ram_gb()
+                disk_working = query_disk_gb(WORKING_DIR)
+                cgroup_fn = globals().get("query_cgroup_ram")
+                if callable(cgroup_fn):
+                    cgroup_ram_pct = float(cgroup_fn().get("pct", 0.0))
+                else:
+                    r_tot = float(ram_info.get("total_gb") or 0.0)
+                    r_used = float(ram_info.get("used_gb") or 0.0)
+                    cgroup_ram_pct = round(max(0.0, min(100.0, (r_used / r_tot) * 100.0)), 1) if r_tot > 0 else 0.0
+                disk_pct_fn = globals().get("compute_disk_pct")
+                if callable(disk_pct_fn):
+                    disk_working_pct = float(disk_pct_fn(disk_working))
+                else:
+                    d_tot = float(disk_working.get("total_gb") or 0.0)
+                    d_used = float(disk_working.get("used_gb") or 0.0)
+                    disk_working_pct = round(max(0.0, min(100.0, (d_used / d_tot) * 100.0)), 1) if d_tot > 0 else 0.0
                 WorkerHandler._hw_cache = {
                     "cpu_pct": cpu_pct,
                     "gpus": query_gpus(),
                     "gpu_processes": query_gpu_processes(),
                     "tpu": query_tpu(),
-                    "ram": query_ram_gb(),
-                    "disk_working": query_disk_gb(WORKING_DIR),
+                    "ram": ram_info,
+                    "cgroup_ram_pct": cgroup_ram_pct,
+                    "disk_working": disk_working,
+                    "disk_working_pct": disk_working_pct,
                     "disk_tmp": query_disk_gb(Path("/tmp")),
                 }
                 WorkerHandler._hw_cache_ts = now_mono
             hw = dict(WorkerHandler._hw_cache)
+        eval_fn = globals().get("evaluate_telemetry_and_brake")
+        if callable(eval_fn):
+            diagnostics = eval_fn(hw.get("cgroup_ram_pct", 0.0), hw.get("disk_working_pct", 0.0))
+        else:
+            diagnostics = None
         return {
             "session_id": SESSION_ID,
             "attached": bool(globals().get("ATTACHED", False)),
+            "transport": str(globals().get("TRANSPORT", "cloudflare")),
             "uptime_sec": round(uptime, 1),
             "remaining_before_drain_sec": round(max(0.0, MAX_LIFETIME_SEC - uptime), 1),
             "idle_sec": round(STATE.idle_sec(), 1),
             "idle_timeout_sec": IDLE_TIMEOUT_SEC,
             "tunnel_url": STATE.tunnel_url,
             "ts_url": STATE.ts_url,
+            "iroh_ticket": getattr(STATE, "iroh_ticket", ""),
             **hw,
+            "diagnostics": diagnostics,
             "active_jobs": STATE.job_mgr.active_count(),
             "pty_sessions": STATE.pty_mgr.names(),
         }
@@ -3485,6 +4863,106 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self.wfile.write(tar_bytes)
                 return
 
+            if route == "/fs/clean_cache":
+                req = self._read_json()
+                res = clean_worker_cache(
+                    max_log_age_sec=float(req.get("max_log_age_sec", 3600.0)),
+                    clear_old_logs=bool(req.get("clear_old_logs", True)),
+                )
+                STATE.events.push(
+                    caller=caller,
+                    kind="clean_cache",
+                    summary=f"clean_cache freed {res['freed_mb']} MB ({res['removed_entries']} cache, {res['cleaned_logs']} logs)",
+                )
+                self._send_json(200, res)
+                return
+
+            if route == "/fs/patch_text":
+                req = self._read_json()
+                res = patch_text_file(
+                    raw_path=req.get("path", ""),
+                    old_text=req.get("old_text", ""),
+                    new_text=req.get("new_text", ""),
+                    expected_sha256=req.get("expected_sha256", ""),
+                    replace_all=bool(req.get("replace_all", False)),
+                )
+                STATE.events.push(
+                    caller=caller,
+                    kind="fs_patch",
+                    summary=f"fs_patch -> {res['path']} ({res['replacements']} replacement(s))",
+                )
+                self._send_json(200, res)
+                return
+
+            if route == "/fs/read_lines":
+                req = self._read_json()
+                res = read_file_lines(
+                    raw_path=req.get("path", ""),
+                    start_line=int(req.get("start_line", 1)),
+                    end_line=int(req.get("end_line", 200)),
+                    max_bytes=min(524288, max(1024, int(req.get("max_bytes", 262144)))),
+                )
+                self._send_json(200, res)
+                return
+
+            if route == "/fs/manifest":
+                req = self._read_json()
+                res = build_remote_manifest(
+                    raw_path=str(req.get("path") or str(WORKING_DIR)),
+                    max_entries=int(req.get("max_entries", 5000)),
+                    max_sec=float(req.get("max_sec", 5.0)),
+                )
+                self._send_json(200, res)
+                return
+
+            if route == "/fs/gcs_put":
+                req = self._read_json()
+                raw_url = str(req.get("create_url") or "")
+                try:
+                    res = stream_file_to_gcs(
+                        raw_path=str(req.get("remote_path") or ""),
+                        create_url=raw_url,
+                        content_type=str(req.get("content_type") or "application/octet-stream"),
+                    )
+                except Exception as gcs_exc:
+                    # Scrub presigned URL & query signature from any raised error
+                    msg = str(gcs_exc)
+                    if raw_url and raw_url in msg:
+                        msg = msg.replace(raw_url, "***REDACTED_URL***")
+                    q = urllib.parse.urlsplit(raw_url).query if raw_url else ""
+                    if q and q in msg:
+                        msg = msg.replace(q, "***")
+                    if isinstance(
+                        gcs_exc,
+                        (PermissionError, ValueError, FileNotFoundError, PayloadTooLargeError, RuntimeError),
+                    ):
+                        raise type(gcs_exc)(msg) from None
+                    raise RuntimeError(f"{type(gcs_exc).__name__}: {msg}") from None
+                STATE.events.push(
+                    caller=caller,
+                    kind="fs_gcs_put",
+                    summary=(
+                        f"fs_gcs_put {Path(res['remote_path']).name} "
+                        f"({round(res['bytes_uploaded'] / 1024, 1)} KB)"
+                    ),
+                )
+                self._send_json(200, res)
+                return
+
+            if route == "/forward/proxy":
+                req = self._read_json()
+                res = proxy_loopback_http(
+                    port=req.get("port"),
+                    method=str(req.get("method") or "GET"),
+                    path=str(req.get("path") or "/"),
+                    headers=req.get("headers"),
+                    body_b64=str(req.get("body_b64") or ""),
+                    timeout=float(req.get("timeout", 30.0)),
+                )
+                STATE.touch_rpc()
+                self._send_json(200, res)
+                return
+
             if route == "/shutdown":
                 STATE.events.push(caller=caller, kind="shutdown", summary="Graceful worker shutdown triggered")
                 STATE.job_mgr.terminate_all_running()
@@ -3497,6 +4975,10 @@ class WorkerHandler(BaseHTTPRequestHandler):
             payload: dict[str, object] = {"error": self._redact(str(exc))}
             if exc.expected_chunk_index is not None:
                 payload["expected_chunk_index"] = exc.expected_chunk_index
+            if getattr(exc, "current_sha256", None) is not None:
+                payload["current_sha256"] = exc.current_sha256
+            if getattr(exc, "expected_sha256", None) is not None:
+                payload["expected_sha256"] = exc.expected_sha256
             self._send_json(409, payload)
         except PayloadTooLargeError as exc:
             self._send_json(413, {"error": self._redact(str(exc))})
@@ -3509,40 +4991,92 @@ class WorkerHandler(BaseHTTPRequestHandler):
         except (FileNotFoundError, KeyError) as exc:
             self._send_json(404, {"error": self._redact(str(exc))})
         except Exception as exc:
-            self._send_json(500, {"error": self._redact(f"{type(exc).__name__}: {exc}")})
+            http_status = getattr(exc, "_http_status", None)
+            if isinstance(http_status, int) and 400 <= http_status < 600:
+                self._send_json(http_status, {"error": self._redact(str(exc))})
+            else:
+                self._send_json(500, {"error": self._redact(f"{type(exc).__name__}: {exc}")})
 
 
 def main() -> None:
     fixup_cuda_env()
+    for sub in ("pip", "hf", "torch"):
+        try:
+            (CACHE_DIR / sub).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
     attached = bool(globals().get("ATTACHED", False))
-    print(f"[worker] booting session={SESSION_ID} on port {RPC_PORT} attached={attached}", flush=True)
+    transport = str(globals().get("TRANSPORT", "cloudflare") or "cloudflare").strip().lower()
+    zero_secret = bool(globals().get("ZERO_SECRET", False))
+    print(
+        f"[worker] booting session={SESSION_ID} on port {RPC_PORT} "
+        f"attached={attached} transport={transport} zero_secret={zero_secret}",
+        flush=True,
+    )
 
-    if not attached:
-        # Pre-warm Kaggle SDK upgrade in parallel with cloudflared startup
+    if not attached and not zero_secret and KAGGLE_SECRET:
+        # Pre-warm Kaggle SDK upgrade in parallel with tunnel startup
         sdk_thread = threading.Thread(target=ensure_kaggle_sdk_for_publish, daemon=True)
         sdk_thread.start()
 
-    bind_host = "127.0.0.1" if attached else "0.0.0.0"
+    # Bind strictly to 127.0.0.1 for attached, direct, iroh, and pure cloudflare;
+    # only expose 0.0.0.0 when Tailscale needs userspace/interface routing.
+    need_wildcard = not attached and (
+        transport == "tailscale" or (transport == "cloudflare" and bool(TS_AUTHKEY))
+    )
+    bind_host = "0.0.0.0" if need_wildcard else "127.0.0.1"
     httpd = FastHTTPServer((bind_host, RPC_PORT), WorkerHandler)
     srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     srv_thread.start()
 
     if not attached:
-        cf_thread = threading.Thread(target=cloudflared_supervisor, daemon=True)
-        cf_thread.start()
-
-        if TS_AUTHKEY:
-            ts_thread = threading.Thread(target=start_tailscale_if_configured, daemon=True)
-            ts_thread.start()
+        if transport == "tailscale":
+            if TS_AUTHKEY:
+                ts_thread = threading.Thread(target=start_tailscale_if_configured, daemon=True)
+                ts_thread.start()
+        elif transport == "iroh":
+            iroh_thread = threading.Thread(target=iroh_supervisor, daemon=True)
+            iroh_thread.start()
+        elif transport == "direct":
+            pass
+        else:
+            cf_thread = threading.Thread(target=cloudflared_supervisor, daemon=True)
+            cf_thread.start()
+            if TS_AUTHKEY:
+                ts_thread = threading.Thread(target=start_tailscale_if_configured, daemon=True)
+                ts_thread.start()
 
     drained = False
     last_gpu_sample = 0.0
+    last_hs_emit = 0.0
     disable_auto_exit = MAX_LIFETIME_SEC >= 10**8
 
     try:
         while not SHUTDOWN_EVENT.wait(5.0):
             now_mono = time.monotonic()
             elapsed = now_mono - START_MONO
+
+            # Proactive 88% cgroup RAM brake & disk telemetry check every 5s
+            try:
+                ram_pct = float(query_cgroup_ram().get("pct", 0.0))
+                disk_pct = compute_disk_pct(query_disk_gb(WORKING_DIR))
+                evaluate_telemetry_and_brake(ram_pct, disk_pct)
+            except Exception:
+                pass
+
+            # Re-emit fresh-nonce sealed [kgsh-hs1] every 10s until first authenticated RPC arrives
+            if (
+                not attached
+                and (zero_secret or transport == "iroh")
+                and not STATE.first_rpc_received
+                and (STATE.tunnel_url or STATE.ts_url or STATE.iroh_ticket)
+                and (now_mono - last_hs_emit >= 10.0)
+            ):
+                last_hs_emit = now_mono
+                try:
+                    emit_sealed_handshake()
+                except Exception:
+                    pass
 
             # Sample GPU utilization every 60s for idle quota protection
             if now_mono - last_gpu_sample >= 60.0:
@@ -3585,7 +5119,7 @@ def main() -> None:
     finally:
         STATE.job_mgr.terminate_all_running()
         STATE.pty_mgr.close_all()
-        if not attached:
+        if not attached and not zero_secret:
             publish_state("stopped")
         httpd.shutdown()
         print("[worker] clean exit(0).", flush=True)

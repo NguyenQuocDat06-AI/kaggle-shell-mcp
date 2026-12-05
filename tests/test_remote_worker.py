@@ -42,7 +42,15 @@ def test_worker_template_compiles_cleanly_and_exposes_pty_routes() -> None:
     assert '"/secrets/set"' in src
     assert '"/secrets/list"' in src
     assert '"/secrets/clear"' in src
+    assert '"/fs/clean_cache"' in src
+    assert '"/fs/patch_text"' in src
+    assert '"/fs/read_lines"' in src
+    assert '"/fs/manifest"' in src
+    assert '"/fs/gcs_put"' in src
+    assert '"/forward/proxy"' in src
     assert "ATTACHED" in src
+    assert "TRANSPORT" in src
+    assert "ZERO_SECRET" in src
 
 
 def test_sandbox_guard_archive_inspect_and_disk_usage(tmp_path: Path) -> None:
@@ -151,6 +159,9 @@ def test_worker_env_scrubbing_pty_isolation_event_bus_and_idempotency(
     assert "KAGGLE_KEY" not in clean_env
     assert "TS_AUTHKEY" not in clean_env
     assert clean_env["KEEP_ME"] == "visible"
+    assert clean_env["PIP_CACHE_DIR"] == "/tmp/kgsh_cache/pip"
+    assert clean_env["HF_HOME"] == "/tmp/kgsh_cache/hf"
+    assert clean_env["TORCH_HOME"] == "/tmp/kgsh_cache/torch"
 
     # Interrupting idle "tui" session never broadcasts SIGINT to busy "agent" session
     mgr = ns["PtyManager"]()
