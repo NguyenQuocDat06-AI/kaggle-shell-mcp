@@ -27,6 +27,12 @@ pub struct ActiveSession {
     pub status: String,
     #[serde(default)]
     pub attached: bool,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub kernel_session_id: Option<i64>,
+    #[serde(default)]
+    pub spec_hash: String,
 }
 
 impl ActiveSession {
@@ -51,6 +57,12 @@ pub struct BootProfile {
     pub competition: String,
     pub idle_timeout_min: u32,
     pub chain_previous_output: bool,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub queue_timeout_sec: u32,
+    #[serde(default)]
+    pub queue_retries: u32,
 }
 
 impl Default for BootProfile {
@@ -64,6 +76,9 @@ impl Default for BootProfile {
             competition: String::new(),
             idle_timeout_min: 0,
             chain_previous_output: false,
+            transport: "auto".to_string(),
+            queue_timeout_sec: 0,
+            queue_retries: 0,
         }
     }
 }
@@ -218,6 +233,10 @@ pub fn load_profiles(state_dir: &Path) -> Vec<BootProfile> {
             if p.slots.is_empty() {
                 p.slots = "1".to_string();
             }
+            if p.transport.trim().is_empty() {
+                p.transport = "auto".to_string();
+            }
+            p.queue_retries = p.queue_retries.min(3);
             out.push(p);
         }
     }
@@ -266,6 +285,10 @@ pub fn save_profile(state_dir: &Path, mut profile: BootProfile) -> Result<Vec<Bo
     if profile.slots.trim().is_empty() {
         profile.slots = "1".to_string();
     }
+    if profile.transport.trim().is_empty() {
+        profile.transport = "auto".to_string();
+    }
+    profile.queue_retries = profile.queue_retries.min(3);
     let key = profile.name.to_ascii_lowercase();
     let mut current: Vec<BootProfile> = load_profiles(state_dir)
         .into_iter()
@@ -446,6 +469,68 @@ mod tests {
             loaded["2"].base_url(),
             "https://kkb-production.jupyter-proxy.kaggle.net/k/12345/secret/proxy/8765"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v12_active_session_transport_and_kernel_session_id_and_boot_profile() {
+        let dir = temp_dir("v12_sess");
+        let sess_json = r#"{
+          "slots": {
+            "1": {
+              "session_id": "direct_sess",
+              "worker_token": "tok_dir",
+              "tunnel_url": "https://kkb-production.jupyter-proxy.kaggle.net/k/987/sec/proxy/8765",
+              "slot": "1",
+              "accelerator": "NvidiaTeslaT4",
+              "attached": true,
+              "transport": "direct",
+              "kernel_session_id": 987654321,
+              "spec_hash": "a1b2c3d4e5f6"
+            },
+            "2": {
+              "session_id": "legacy_sess",
+              "worker_token": "tok_leg",
+              "tunnel_url": "https://legacy.trycloudflare.com",
+              "slot": "2"
+            }
+          }
+        }"#;
+        fs::write(dir.join("sessions.json"), sess_json).unwrap();
+        let loaded = load_all_sessions(&dir);
+        assert_eq!(loaded["1"].transport, "direct");
+        assert_eq!(loaded["1"].kernel_session_id, Some(987654321));
+        assert_eq!(loaded["1"].spec_hash, "a1b2c3d4e5f6");
+        assert_eq!(loaded["2"].transport, "");
+        assert_eq!(loaded["2"].kernel_session_id, None);
+        assert_eq!(loaded["2"].spec_hash, "");
+
+        // BootProfile persists transport + queue_retry (clamping retries <= 3)
+        let p = BootProfile {
+            name: "direct-fast".into(),
+            transport: "direct".into(),
+            queue_timeout_sec: 180,
+            queue_retries: 9,
+            ..Default::default()
+        };
+        let saved = save_profile(&dir, p).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].transport, "direct");
+        assert_eq!(saved[0].queue_timeout_sec, 180);
+        assert_eq!(saved[0].queue_retries, 3);
+
+        // Legacy profiles.json without v1.2 fields deserializes cleanly with defaults
+        fs::write(
+            dir.join("profiles.json"),
+            r#"{"profiles":[{"name":"old","accelerator":"cpu","slots":"1"}]}"#,
+        )
+        .unwrap();
+        let reloaded = load_profiles(&dir);
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].transport, "auto");
+        assert_eq!(reloaded[0].queue_timeout_sec, 0);
+        assert_eq!(reloaded[0].queue_retries, 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

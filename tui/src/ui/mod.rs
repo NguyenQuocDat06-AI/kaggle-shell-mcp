@@ -13,12 +13,14 @@ use modals::render_modal;
 use panes::{render_pane, render_preview_drawer};
 
 use crate::app::{
-    current_unix_sec, display_width_up_to, ensure_scroll, filtered_palette_items, fmt_bytes, App,
-    EditorModalState, InputFocus, Modal, PaletteModalState, PaneKind, PathActionKind,
-    PathActionModalState, Preset, PublishDatasetModalState, SelectionKind, Side,
-    SmartInspectModalState, SpawnJobModalState, SortMode, SubmitCompModalState, SyncModalState,
-    TextField, UiRects, WorkersModalState, ACCELERATORS, HUB_CATEGORIES, SWAP_PANE_OPTIONS,
+    current_unix_sec, display_width_up_to, ensure_scroll, filtered_palette_items, fmt_bytes,
+    format_metric_value, App, EditorModalState, InputFocus, Modal, PaletteModalState, PaneKind,
+    PathActionKind, PathActionModalState, Preset, PublishDatasetModalState, SelectionKind,
+    ShellViewMode, Side, SmartInspectModalState, SpawnJobModalState, SortMode,
+    SubmitCompModalState, SyncModalState, TextField, UiRects, WorkersModalState, ACCELERATORS,
+    HUB_CATEGORIES, SWAP_PANE_OPTIONS, TRANSPORTS,
 };
+use crate::worker::{redact_proxy_url, AlertLevel};
 use crate::file_icons::{
     du_micro_bar, file_badge, fmt_mtime, highlight_preview_line, truncate_end, truncate_middle,
     ACCENT, BG, BORDER, BORDER_ACTIVE, ERR, MARKED_BG, MUTED, OK, SEL_BG, SEL_GHOST_BG, SURFACE,
@@ -264,6 +266,10 @@ fn render_top_nav(f: &mut Frame, app: &mut App, area: Rect) {
 
     let active_sess = app.active_session();
     let is_attached = active_sess.as_ref().map(|s| s.attached).unwrap_or(false);
+    let sess_transport = active_sess
+        .as_ref()
+        .map(|s| s.transport.trim().to_ascii_lowercase())
+        .unwrap_or_default();
     let acc = active_sess.map(|s| s.accelerator).unwrap_or_else(|| "idle".into());
     let dot_col = if app.is_online { OK } else { WARN };
     let rtt = app.rtt_ms.map(|r| format!(" {:.0}ms", r)).unwrap_or_default();
@@ -272,7 +278,17 @@ fn render_top_nav(f: &mut Frame, app: &mut App, area: Rect) {
         .as_ref()
         .map(|q| format!(" · GPU {:.1}h", q.gpu.remaining_hours))
         .unwrap_or_default();
-    let attached_badge = if is_attached { " [ATTACHED]" } else { "" };
+    let attached_badge: String = if is_attached {
+        " [ATTACHED]".into()
+    } else if !sess_transport.is_empty()
+        && sess_transport != "cloudflare"
+        && sess_transport != "auto"
+    {
+        format!(" [{}]", sess_transport.to_ascii_uppercase())
+    } else {
+        String::new()
+    };
+    let has_badge = !attached_badge.is_empty();
     let worker_txt = format!("slot={} {}{}{}", app.current_slot, acc, rtt, gpu_q);
     let worker_full_w = 2 + worker_txt.chars().count() as u16 + attached_badge.chars().count() as u16; // "● " + worker_txt + badge
     let mouse_lbl = if app.mouse_capture { "F8 Select" } else { "F8 Mouse:OFF" };
@@ -288,9 +304,9 @@ fn render_top_nav(f: &mut Frame, app: &mut App, area: Rect) {
         app.rects.nav_workers = Rect::new(x, y, worker_full_w, 1);
         spans.push(Span::styled("● ", Style::default().fg(dot_col)));
         spans.push(Span::styled(worker_txt, Style::default().fg(TEXT)));
-        if is_attached {
+        if has_badge {
             spans.push(Span::styled(
-                attached_badge,
+                attached_badge.clone(),
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             ));
         }
@@ -321,9 +337,9 @@ fn render_top_nav(f: &mut Frame, app: &mut App, area: Rect) {
         app.rects.nav_workers = Rect::new(x, y, worker_full_w, 1);
         spans.push(Span::styled("● ", Style::default().fg(dot_col)));
         spans.push(Span::styled(worker_txt, Style::default().fg(TEXT)));
-        if is_attached {
+        if has_badge {
             spans.push(Span::styled(
-                attached_badge,
+                attached_badge.clone(),
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             ));
         }
@@ -381,18 +397,50 @@ fn render_slim_telemetry(f: &mut Frame, app: &App, area: Rect) {
     };
     let drain_s = st.remaining_before_drain_sec.max(0.0) as u64;
     let run_jobs = app.jobs.iter().filter(|j| j.status == "running").count();
-    let line1 = Line::from(vec![
+    let ram_pct = st.effective_cgroup_ram_pct();
+    let ram_lvl = st.ram_alert_level();
+    let (ram_txt, ram_st) = match ram_lvl {
+        AlertLevel::Crit => (
+            format!("RAM {:.1}/{:.1}G ({:.0}%!)", st.ram.used_gb, st.ram.total_gb, ram_pct),
+            Style::default().fg(ERR).add_modifier(Modifier::BOLD),
+        ),
+        AlertLevel::Warn => (
+            format!("RAM {:.1}/{:.1}G ({:.0}%!)", st.ram.used_gb, st.ram.total_gb, ram_pct),
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        ),
+        AlertLevel::Normal => (
+            format!("RAM {:.1}/{:.1}G", st.ram.used_gb, st.ram.total_gb),
+            Style::default().fg(MUTED),
+        ),
+    };
+    let disk_pct = st.effective_disk_working_pct();
+    let disk_lvl = st.disk_alert_level();
+    let (disk_txt, disk_st) = match disk_lvl {
+        AlertLevel::Crit => (
+            format!("Disk {:.1}/{:.1}G ({:.0}%!)", st.disk_working.used_gb, st.disk_working.total_gb, disk_pct),
+            Style::default().fg(ERR).add_modifier(Modifier::BOLD),
+        ),
+        AlertLevel::Warn => (
+            format!("Disk {:.1}/{:.1}G ({:.0}%!)", st.disk_working.used_gb, st.disk_working.total_gb, disk_pct),
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        ),
+        AlertLevel::Normal => (
+            format!("Disk {:.1}/{:.1}G", st.disk_working.used_gb, st.disk_working.total_gb),
+            Style::default().fg(MUTED),
+        ),
+    };
+    let mut line1_spans = vec![
         Span::styled(" MCP ", Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
         Span::styled(state_txt, Style::default().fg(state_col)),
         Span::styled(" │ ", Style::default().fg(BORDER)),
         Span::styled(compute, Style::default().fg(TEXT)),
+        Span::styled(" · ", Style::default().fg(MUTED)),
+        Span::styled(ram_txt, ram_st),
+        Span::styled(" · ", Style::default().fg(MUTED)),
+        Span::styled(disk_txt, disk_st),
         Span::styled(
             format!(
-                " · RAM {:.1}/{:.1}G · Disk {:.1}/{:.1}G · /tmp {:.0}G free · Drain {}h{:02}m · Jobs {}",
-                st.ram.used_gb,
-                st.ram.total_gb,
-                st.disk_working.used_gb,
-                st.disk_working.total_gb,
+                " · /tmp {:.0}G free · Drain {}h{:02}m · Jobs {}",
                 st.disk_tmp.free_gb,
                 drain_s / 3600,
                 (drain_s % 3600) / 60,
@@ -400,7 +448,21 @@ fn render_slim_telemetry(f: &mut Frame, app: &App, area: Rect) {
             ),
             Style::default().fg(MUTED),
         ),
-    ]);
+    ];
+    if let Some(ref diag) = st.diagnostics {
+        if !diag.code.trim().is_empty() {
+            let dcol = if diag.severity.eq_ignore_ascii_case("warning") {
+                WARN
+            } else {
+                ERR
+            };
+            line1_spans.push(Span::styled(
+                format!(" [{}]", diag.code.trim()),
+                Style::default().fg(dcol).add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+    let line1 = Line::from(line1_spans);
     f.render_widget(Paragraph::new(line1).style(Style::default().bg(BG)), rows[0]);
 
     let cols = Layout::default()
@@ -792,6 +854,7 @@ mod tests {
                     log_size_kb: 10.0,
                     started_at: 1.0,
                     pid: Some(4242),
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -901,6 +964,8 @@ mod tests {
         app.open_workers_modal(0);
         small_term.draw(|f| render(f, &mut app)).unwrap();
         app.open_workers_modal(1);
+        small_term.draw(|f| render(f, &mut app)).unwrap();
+        app.open_workers_modal(2);
         small_term.draw(|f| render(f, &mut app)).unwrap();
         app.modal = Some(Modal::Help);
         small_term.draw(|f| render(f, &mut app)).unwrap();
@@ -1094,6 +1159,7 @@ mod tests {
                 log_size_kb: 48.2,
                 started_at: 1000.0,
                 pid: Some(4821),
+                ..Default::default()
             }],
             latest_seq: 4,
             events: vec![],

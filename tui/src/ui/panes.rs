@@ -3,7 +3,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Cell, Paragraph, Row, Scrollbar, ScrollbarOrientation,
-    ScrollbarState, Table, Wrap,
+    ScrollbarState, Sparkline, Table, Wrap,
 };
 use ratatui::Frame;
 
@@ -29,14 +29,22 @@ pub(super) fn render_pane(f: &mut Frame, app: &mut App, side: Side, area: Rect) 
     let opp_is_local = matches!(app.pane(side.opposite()), PaneKind::LocalFiles(_));
 
     let (pane_tag, top_left, top_right, ro_badge, bot_left, bot_right) = match app.pane(side) {
-        PaneKind::Shell => (
-            PaneTag::Shell,
-            format!(" {} Shell ", dot),
-            if app.zoomed && is_active { " [ZOOM] ".into() } else { String::new() },
-            false,
-            Line::default(),
-            Line::default(),
-        ),
+        PaneKind::Shell => {
+            let mode_pill = format!("[{}]", app.shell_view_mode.pill());
+            let right_title = if app.zoomed && is_active {
+                format!(" {} [ZOOM] ", mode_pill)
+            } else {
+                format!(" {} ", mode_pill)
+            };
+            (
+                PaneTag::Shell,
+                format!(" {} Shell ", dot),
+                right_title,
+                false,
+                Line::default(),
+                Line::default(),
+            )
+        }
         PaneKind::LocalFiles(lp) => {
             let folder = lp
                 .dir
@@ -183,12 +191,19 @@ pub(super) fn render_pane(f: &mut Frame, app: &mut App, side: Side, area: Rect) 
         .style(Style::default().bg(BG));
 
     if !top_right.is_empty() {
+        let right_col = if ro_badge {
+            WARN
+        } else if pane_tag == PaneTag::Shell {
+            match app.shell_view_mode {
+                ShellViewMode::Unified => MUTED,
+                ShellViewMode::Human => OK,
+                ShellViewMode::AgentLive => ACCENT,
+            }
+        } else {
+            MUTED
+        };
         blk = blk.title_top(
-            Line::from(Span::styled(
-                top_right,
-                Style::default().fg(if ro_badge { WARN } else { MUTED }),
-            ))
-            .right_aligned(),
+            Line::from(Span::styled(top_right, Style::default().fg(right_col))).right_aligned(),
         );
     }
 
@@ -826,7 +841,9 @@ fn render_shell_body(f: &mut Frame, app: &mut App, is_active: bool, area: Rect) 
         .split(area);
 
     let mut lines: Vec<Line> = Vec::new();
-    for ev in app.activities.iter().rev().take(60).rev() {
+    let visible_acts = app.visible_shell_activities();
+    let start_act = visible_acts.len().saturating_sub(60);
+    for ev in &visible_acts[start_act..] {
         let tag_col = if ev.caller == "mcp" { ACCENT } else { MUTED };
         let ec = match ev.exit_code {
             Some(0) => Span::styled(" ✓0", Style::default().fg(OK)),
@@ -857,42 +874,77 @@ fn render_shell_body(f: &mut Frame, app: &mut App, is_active: bool, area: Rect) 
             ]));
         }
     }
-    if let Some(ref run) = app.running_exec {
-        let spin = SPINNER[(app.frame_tick as usize) % SPINNER.len()];
-        let elapsed = run.started_at.elapsed().as_secs_f64();
-        lines.push(Line::from(vec![
-            Span::styled("│ ", Style::default().fg(ACCENT)),
-            Span::styled(
-                format!("{} [running {:.1}s] ", spin, elapsed),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("$ {}", run.command), Style::default().fg(TEXT)),
-            Span::styled("  (Ctrl+C stop)", Style::default().fg(MUTED)),
-        ]));
-        if !run.live_output.is_empty() {
-            let live_lines: Vec<&str> = run.live_output.lines().collect();
-            let skip_n = live_lines.len().saturating_sub(40);
-            for dl in live_lines.into_iter().skip(skip_n) {
+    if matches!(app.shell_view_mode, ShellViewMode::Unified | ShellViewMode::Human) {
+        if let Some(ref run) = app.running_exec {
+            let spin = SPINNER[(app.frame_tick as usize) % SPINNER.len()];
+            let elapsed = run.started_at.elapsed().as_secs_f64();
+            lines.push(Line::from(vec![
+                Span::styled("│ ", Style::default().fg(ACCENT)),
+                Span::styled(
+                    format!("{} [running {:.1}s] ", spin, elapsed),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("$ {}", run.command), Style::default().fg(TEXT)),
+                Span::styled("  (Ctrl+C stop)", Style::default().fg(MUTED)),
+            ]));
+            if !run.live_output.is_empty() {
+                let live_lines: Vec<&str> = run.live_output.lines().collect();
+                let skip_n = live_lines.len().saturating_sub(40);
+                for dl in live_lines.into_iter().skip(skip_n) {
+                    lines.push(Line::from(vec![
+                        Span::styled("│   ", Style::default().fg(ACCENT)),
+                        Span::styled(dl.to_string(), Style::default().fg(TEXT)),
+                    ]));
+                }
+            } else if elapsed >= 2.0 && !run.worker_has_live {
                 lines.push(Line::from(vec![
-                    Span::styled("│   ", Style::default().fg(ACCENT)),
-                    Span::styled(dl.to_string(), Style::default().fg(TEXT)),
+                    Span::styled("│   ", Style::default().fg(BORDER)),
+                    Span::styled(
+                        "waiting for output... (use :run <cmd> or Alt+Enter for instant streaming on older workers; reboot F5 for live PTY)",
+                        Style::default().fg(MUTED),
+                    ),
                 ]));
             }
-        } else if elapsed >= 2.0 && !run.worker_has_live {
+        }
+    }
+    if matches!(app.shell_view_mode, ShellViewMode::Unified | ShellViewMode::AgentLive) {
+        if let Some(ref arun) = app.agent_live_exec {
+            let spin = SPINNER[(app.frame_tick as usize) % SPINNER.len()];
+            let elapsed = arun.started_at.elapsed().as_secs_f64();
             lines.push(Line::from(vec![
-                Span::styled("│   ", Style::default().fg(BORDER)),
+                Span::styled("│ ", Style::default().fg(ACCENT)),
                 Span::styled(
-                    "waiting for output... (use :run <cmd> or Alt+Enter for instant streaming on older workers; reboot F5 for live PTY)",
-                    Style::default().fg(MUTED),
+                    format!("{} [agent live {:.1}s] ", spin, elapsed),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
+                Span::styled(format!("$ {}", arun.command), Style::default().fg(TEXT)),
+                Span::styled("  (watch-only · Ctrl+C isolated)", Style::default().fg(MUTED)),
             ]));
+            if !arun.live_output.is_empty() {
+                let live_lines: Vec<&str> = arun.live_output.lines().collect();
+                let skip_n = live_lines.len().saturating_sub(40);
+                for dl in live_lines.into_iter().skip(skip_n) {
+                    lines.push(Line::from(vec![
+                        Span::styled("│   ", Style::default().fg(ACCENT)),
+                        Span::styled(dl.to_string(), Style::default().fg(TEXT)),
+                    ]));
+                }
+            }
         }
     }
     if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " Ready. Type bash or :commands below (:run <cmd> / Alt+Enter for streaming loops).",
-            Style::default().fg(MUTED),
-        )));
+        let empty_msg = match app.shell_view_mode {
+            ShellViewMode::Unified => {
+                " Ready. Type bash or :commands below (Alt+1 Unified · Alt+2 Human · Alt+3 Agent Live)."
+            }
+            ShellViewMode::Human => {
+                " Human Shell view (Alt+1 Unified · Alt+3 Agent Live) — no local TUI commands yet."
+            }
+            ShellViewMode::AgentLive => {
+                " Agent Live view (Alt+1 Unified · Alt+2 Human) — waiting for MCP agent activity..."
+            }
+        };
+        lines.push(Line::from(Span::styled(empty_msg, Style::default().fg(MUTED))));
     }
     app.rects.shell_content_rect = chunks[0];
     let h = chunks[0].height as usize;
@@ -928,10 +980,54 @@ fn render_shell_body(f: &mut Frame, app: &mut App, is_active: bool, area: Rect) 
 }
 
 fn render_jobs_body(f: &mut Frame, app: &mut App, side: Side, is_active: bool, area: Rect) {
+    let active_diag = app
+        .jobs
+        .get(app.selected_job_idx)
+        .and_then(|j| j.diagnostics.as_ref())
+        .filter(|d| !d.code.trim().is_empty())
+        .or_else(|| {
+            app.worker_status
+                .diagnostics
+                .as_ref()
+                .filter(|d| !d.code.trim().is_empty())
+        })
+        .cloned();
+
+    let body_area = if let Some(ref diag) = active_diag {
+        if area.height >= 6 {
+            let top_split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(4)])
+                .split(area);
+            let dcol = if diag.severity.eq_ignore_ascii_case("warning") {
+                WARN
+            } else {
+                ERR
+            };
+            let msg = truncate_end(&diag.message, top_split[0].width.saturating_sub(24) as usize);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        format!(" [{}] ", diag.code.trim()),
+                        Style::default().fg(dcol).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(msg, Style::default().fg(TEXT)),
+                ]))
+                .style(Style::default().bg(SURFACE)),
+                top_split[0],
+            );
+            top_split[1]
+        } else {
+            area
+        }
+    } else {
+        area
+    };
+
     let vsplit = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-        .split(area);
+        .split(body_area);
 
     set_list_rect(&mut app.rects, side, vsplit[0]);
     let hdr = Row::new(["ID", "Name", "GPU", "State", "Time"])
@@ -943,19 +1039,28 @@ fn render_jobs_body(f: &mut Frame, app: &mut App, side: Side, is_active: bool, a
         .map(|(i, j)| {
             let short_id: String = j.job_id.chars().rev().take(11).collect::<String>().chars().rev().collect();
             let st_col = match j.status.as_str() { "running" => WARN, "completed" => OK, _ => ERR };
+            let st_txt = if let Some(ref d) = j.diagnostics {
+                if !d.code.trim().is_empty() {
+                    format!("{} [{}]", j.status, d.code.trim())
+                } else {
+                    j.status.clone()
+                }
+            } else {
+                j.status.clone()
+            };
             let st = if is_active && i == app.selected_job_idx { Style::default().bg(SEL_BG).fg(Color::White) } else { Style::default() };
             Row::new([
                 Cell::from(short_id),
                 Cell::from(j.name.clone()),
                 Cell::from(if j.gpu_ids.is_empty() { "all" } else { &j.gpu_ids }.to_string()),
-                Cell::from(Span::styled(j.status.clone(), Style::default().fg(st_col))),
+                Cell::from(Span::styled(st_txt, Style::default().fg(st_col))),
                 Cell::from(format!("{:.0}s", j.runtime_sec)),
             ])
             .style(st)
         })
         .collect();
     f.render_widget(
-        Table::new(rows, [Constraint::Length(12), Constraint::Min(10), Constraint::Length(6), Constraint::Length(10), Constraint::Length(7)]).header(hdr),
+        Table::new(rows, [Constraint::Length(12), Constraint::Min(10), Constraint::Length(6), Constraint::Length(18), Constraint::Length(7)]).header(hdr),
         vsplit[0],
     );
 
@@ -1018,16 +1123,39 @@ fn render_logs_body(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
-        .split(area);
+    let show_metrics = app.job_metrics.has_any() && area.height >= 8;
+    let spark_opt = if show_metrics {
+        app.job_metrics.sparkline_data()
+    } else {
+        None
+    };
+    let (status_rect, filter_rect, metrics_summary_rect, spark_rect, logs_rect) = if show_metrics {
+        let spark_h = if spark_opt.is_some() { 2 } else { 0 };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(spark_h),
+                Constraint::Min(1),
+            ])
+            .split(area);
+        (chunks[0], chunks[1], Some(chunks[2]), Some(chunks[3]), chunks[4])
+    } else {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+            .split(area);
+        (chunks[0], chunks[1], None, None, chunks[2])
+    };
 
-    // Row 0: Live Job Status Bar + clickable controls
-    let mut jx = chunks[0].x;
-    let jy = chunks[0].y;
-    let jmax = chunks[0].x + chunks[0].width;
+    // Row 0: Live Job Status Bar + diagnostics badge + clickable controls
+    let mut jx = status_rect.x;
+    let jy = status_rect.y;
+    let jmax = status_rect.x + status_rect.width;
     let mut j_spans = Vec::new();
+    let mut job_diag = None;
     if let Some(job) = app.jobs.iter().find(|j| j.job_id == app.selected_job_id).cloned() {
         let (badge, bcol) = match job.status.as_str() {
             "running" => (" ● RUNNING ", WARN),
@@ -1043,6 +1171,7 @@ fn render_logs_body(f: &mut Frame, app: &mut App, area: Rect) {
         j_spans.push(Span::styled(badge, Style::default().fg(bcol).add_modifier(Modifier::BOLD)));
         j_spans.push(Span::styled(head.clone(), Style::default().fg(TEXT)));
         jx = jx.saturating_add((badge.chars().count() + head.chars().count()) as u16);
+        job_diag = job.diagnostics.filter(|d| !d.code.trim().is_empty());
         if job.status == "running" {
             key_hint_btn(&mut app.rects, &mut j_spans, &mut jx, jy, jmax, "logs-kill-job", "x", "kill", ERR);
         }
@@ -1051,10 +1180,25 @@ fn render_logs_body(f: &mut Frame, app: &mut App, area: Rect) {
         j_spans.push(Span::styled(lbl, Style::default().fg(MUTED)));
         jx = jx.saturating_add(lbl.chars().count() as u16);
     }
+    let diag_badge = job_diag.or_else(|| {
+        app.worker_status
+            .diagnostics
+            .clone()
+            .filter(|d| !d.code.trim().is_empty())
+    });
+    if let Some(ref d) = diag_badge {
+        let tag = format!("[{}] ", d.code.trim());
+        let w = tag.chars().count() as u16;
+        if jx + w < jmax {
+            let dcol = if d.severity.eq_ignore_ascii_case("warning") { WARN } else { ERR };
+            j_spans.push(Span::styled(tag, Style::default().fg(dcol).add_modifier(Modifier::BOLD)));
+            jx = jx.saturating_add(w);
+        }
+    }
     let pause_lbl = if app.logs_paused { "resume" } else { "pause" };
     key_hint_btn(&mut app.rects, &mut j_spans, &mut jx, jy, jmax, "foot-log-pause", "Spc", pause_lbl, TEXT);
     key_hint_btn(&mut app.rects, &mut j_spans, &mut jx, jy, jmax, "foot-log-copy", "y", "copy", TEXT);
-    f.render_widget(Paragraph::new(Line::from(j_spans)).style(Style::default().bg(BG)), chunks[0]);
+    f.render_widget(Paragraph::new(Line::from(j_spans)).style(Style::default().bg(BG)), status_rect);
 
     let filtering = app.input_focus == InputFocus::LogFilter;
     let mut lf_spans = vec![Span::styled(
@@ -1065,15 +1209,59 @@ fn render_logs_body(f: &mut Frame, app: &mut App, area: Rect) {
     lf_spans.push(Span::styled(if app.logs_paused { "  [PAUSED]" } else { "" }, Style::default().fg(WARN)));
     f.render_widget(
         Paragraph::new(Line::from(lf_spans)).style(Style::default().bg(SURFACE)),
-        chunks[1],
+        filter_rect,
     );
-    app.rects.logs_content_rect = chunks[2];
+
+    if let Some(m_rect) = metrics_summary_rect {
+        let mut m_spans = vec![Span::styled(
+            " METRICS ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )];
+        for (k, v) in app.job_metrics.summary_pairs() {
+            let val_txt = format_metric_value(v);
+            let val_st = if !v.is_finite() {
+                Style::default().fg(ERR).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT)
+            };
+            m_spans.push(Span::styled(format!("{}=", k), Style::default().fg(MUTED)));
+            m_spans.push(Span::styled(val_txt, val_st));
+            m_spans.push(Span::raw("  "));
+        }
+        if let Some(ref sp) = spark_opt {
+            m_spans.push(Span::styled(
+                format!(
+                    "[{} {}..{}]",
+                    sp.key,
+                    format_metric_value(sp.min),
+                    format_metric_value(sp.max)
+                ),
+                Style::default().fg(MUTED),
+            ));
+        }
+        f.render_widget(
+            Paragraph::new(Line::from(m_spans)).style(Style::default().bg(BG)),
+            m_rect,
+        );
+    }
+
+    if let (Some(s_rect), Some(sp)) = (spark_rect, spark_opt) {
+        if s_rect.height > 0 && s_rect.width > 2 {
+            let sp_widget = Sparkline::default()
+                .data(&sp.bars)
+                .max(100)
+                .style(Style::default().fg(ACCENT).bg(BG));
+            f.render_widget(sp_widget, s_rect);
+        }
+    }
+
+    app.rects.logs_content_rect = logs_rect;
     let filtered = app.filtered_log_lines();
-    let lh = chunks[2].height as usize;
+    let lh = logs_rect.height as usize;
     let max_sc = filtered.len().saturating_sub(lh);
     let sc = if !app.logs_paused || app.log_scroll > max_sc { max_sc } else { app.log_scroll };
     let vis: Vec<Line> = filtered.into_iter().skip(sc).take(lh).map(|s| Line::from(s.as_str())).collect();
-    f.render_widget(Paragraph::new(vis), chunks[2]);
+    f.render_widget(Paragraph::new(vis), logs_rect);
 }
 
 fn render_hub_list_body(f: &mut Frame, app: &mut App, side: Side, is_active: bool, area: Rect) {

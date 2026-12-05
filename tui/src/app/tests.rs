@@ -577,29 +577,54 @@ use tokio::sync::mpsc;
         app.open_workers_modal(0);
         assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 0));
 
-        // Tab toggles 0 -> 1
+        // Tab cycles smoothly 0 -> 1 -> 2 -> 0 across all 3 tabs
         app.handle_key(ke(KeyCode::Tab, KeyModifiers::NONE));
         assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 1));
 
-        // Move to middle field (`Datasets (csv)`, idx 4), Tab must still toggle back 1 -> 0
+        // Move to middle field (`Target Slot(s)`, idx 4), Tab must advance 1 -> 2 (Quick Attach)
         for _ in 0..4 {
             app.handle_key(ke(KeyCode::Down, KeyModifiers::NONE));
         }
         assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.field_idx == 4));
         app.handle_key(ke(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 2));
+        // Tab from 2 wraps cleanly back to 0
+        app.handle_key(ke(KeyCode::Tab, KeyModifiers::NONE));
         assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 0));
 
-        // Right on Tab 0 -> Tab 1; BackTab on Tab 1 -> Tab 0
+        // Right on Tab 0 -> Tab 1; BackTab cycles 1 -> 0 -> 2 -> 1
         app.handle_key(ke(KeyCode::Right, KeyModifiers::NONE));
         assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 1));
         app.handle_key(ke(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 0));
-
-        // Alt+Right / Alt+Left switch tabs directly
-        app.handle_key(ke(KeyCode::Right, KeyModifiers::ALT));
+        app.handle_key(ke(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 2));
+        app.handle_key(ke(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 1));
+
+        // Alt+Right / Alt+Left cycle smoothly across all 3 tabs
         app.handle_key(ke(KeyCode::Left, KeyModifiers::ALT));
         assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 0));
+        app.handle_key(ke(KeyCode::Right, KeyModifiers::ALT));
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 1));
+        app.handle_key(ke(KeyCode::Right, KeyModifiers::ALT));
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 2));
+        app.handle_key(ke(KeyCode::Right, KeyModifiers::ALT));
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 0));
+        app.handle_key(ke(KeyCode::Left, KeyModifiers::ALT));
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 2));
+
+        // Alt+1 / Alt+2 / Alt+3 jump directly to modal tabs WITHOUT mutating ShellViewMode!
+        app.shell_view_mode = ShellViewMode::Human;
+        app.handle_key(ke(KeyCode::Char('3'), KeyModifiers::ALT));
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 2));
+        assert_eq!(app.shell_view_mode, ShellViewMode::Human);
+        app.handle_key(ke(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 0));
+        assert_eq!(app.shell_view_mode, ShellViewMode::Human);
+        app.handle_key(ke(KeyCode::Char('2'), KeyModifiers::ALT));
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.tab == 1));
+        assert_eq!(app.shell_view_mode, ShellViewMode::Human);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1117,6 +1142,499 @@ use tokio::sync::mpsc;
         });
         assert!(app.active_transfers.is_empty());
         assert!(app.active_tasks.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_v12_quick_attach_transport_queue_retry_and_redaction() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        // 1. Queue Retry parser edge cases & hard cap <= 3
+        assert_eq!(parse_queue_retry(""), (0, 0));
+        assert_eq!(parse_queue_retry("180/3"), (180, 3));
+        assert_eq!(parse_queue_retry("120/9"), (120, 3));
+        assert_eq!(parse_queue_retry("90"), (90, 2));
+        assert_eq!(parse_queue_retry("0/3"), (0, 0));
+        assert_eq!(parse_queue_retry("180/0"), (0, 0));
+
+        let dir = std::env::temp_dir().join(format!("kgsh_v12_attach_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Self-contained stdlib-only Python stub bridge (ZERO pip deps!)
+        let stub = dir.join("v12_stub_bridge.py");
+        let log_path = dir.join("bridge_calls.jsonl");
+        std::fs::write(
+            &stub,
+            format!(
+                r#"import json, sys
+log_p = {log_p:?}
+def record(act, payload):
+    with open(log_p, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"action": act, "payload": payload}}) + "\n")
+if len(sys.argv) > 1 and sys.argv[1] == "--daemon":
+    for raw in sys.stdin.buffer:
+        if not raw.strip():
+            continue
+        req = json.loads(raw.decode("utf-8"))
+        act = req.get("action")
+        payload = req.get("payload") or {{}}
+        record(act, payload)
+        if act == "attach":
+            resp = {{"id": req.get("id"), "ok": True, "data": {{"slot": payload.get("slot", "1"), "attached": True, "accelerator": "NvidiaL4"}}}}
+        elif act == "boot":
+            resp = {{"id": req.get("id"), "ok": True, "data": {{"slot": "1", "ok": True}}}}
+        else:
+            resp = {{"id": req.get("id"), "ok": True, "data": {{}}}}
+        sys.stdout.buffer.write((json.dumps(resp) + "\n").encode("ascii"))
+        sys.stdout.buffer.flush()
+    sys.exit(0)
+"#,
+                log_p = log_path.to_string_lossy().to_string()
+            ),
+        )
+        .unwrap();
+
+        let py = PythonBridge::discover(None).python_exe;
+        let bridge = PythonBridge::with_custom_args(
+            py,
+            None,
+            dir.clone(),
+            vec![stub.to_string_lossy().to_string()],
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(dir.clone(), "1".into(), bridge.clone(), tx);
+
+        // 2. Tab 1: Select Transport (Direct) & Queue Retry ("180/3") and submit boot
+        app.open_workers_modal(1);
+        for _ in 0..3 {
+            app.handle_key(ke(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.field_idx == 3));
+        app.handle_key(ke(KeyCode::Right, KeyModifiers::NONE)); // auto -> direct
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.transport_idx == 1));
+
+        // Move to Queue Retry field (idx 9) and type "180/3"
+        for _ in 0..6 {
+            app.handle_key(ke(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert!(matches!(app.modal, Some(Modal::Workers(ref m)) if m.field_idx == 9));
+        for ch in "180/3".chars() {
+            app.handle_key(ke(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+
+        // Render Tab 1 on both normal and narrow viewports
+        let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let tab1_screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(tab1_screen.contains("3 Quick Attach"));
+        assert!(tab1_screen.contains("Direct (12s Interactive Pool)"));
+        assert!(tab1_screen.contains("180/3"));
+
+        // Press Enter on Tab 1 -> triggers boot with transport="direct", queue_timeout_sec=180, queue_retries=3
+        app.handle_key(ke(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+
+        // 3. Tab 2: Quick Attach with raw secret proxy URL + redaction checks
+        let secret_tok = "SECRET_TUI_PROXY_TOKEN_XYZ";
+        let secret_qs = "SECRET_QS_TOK_999";
+        let raw_url = format!(
+            "https://kkb-production.jupyter-proxy.kaggle.net/k/777/{}/proxy?token={}",
+            secret_tok, secret_qs
+        );
+
+        app.open_workers_modal(2);
+        app.handle_paste(raw_url.clone());
+        // Move to Target Slot (field 1) -> set "2", then Force Replace (field 2) -> Space toggles true
+        app.handle_key(ke(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(ke(KeyCode::Backspace, KeyModifiers::NONE));
+        app.handle_key(ke(KeyCode::Char('2'), KeyModifiers::NONE));
+        app.handle_key(ke(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(ke(KeyCode::Char(' '), KeyModifiers::NONE));
+
+        // Render Tab 2 -> token-scrubbed preview visible
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let tab2_screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(tab2_screen.contains("/k/777/***/proxy"));
+
+        // Submit Quick-Attach via Enter -> task label, conduit & toast MUST NEVER contain secret tokens!
+        app.handle_key(ke(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        for (_, lbl) in &app.active_tasks {
+            assert!(!lbl.contains(secret_tok));
+            assert!(!lbl.contains(secret_qs));
+        }
+        assert!(!app.conduit.summary.contains(secret_tok));
+        if let Some(ref toast) = app.toast {
+            assert!(!toast.text.contains(secret_tok));
+            assert!(!toast.text.contains(secret_qs));
+        }
+
+        // Wait for both stub bridge calls (boot + attach) to finish
+        let mut saw_boot = false;
+        let mut saw_attach = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !(saw_boot && saw_attach) {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                if matches!(msg, AppMsg::BootDone(_)) {
+                    saw_boot = true;
+                } else if matches!(msg, AppMsg::AttachDone { .. }) {
+                    saw_attach = true;
+                }
+                app.handle_msg(msg);
+            }
+        }
+        assert!(saw_boot, "expected BootDone from stub bridge");
+        assert!(saw_attach, "expected AttachDone from stub bridge");
+
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let calls: Vec<serde_json::Value> = logged
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let boot_call = calls.iter().find(|c| c["action"] == "boot").expect("boot recorded");
+        assert_eq!(boot_call["payload"]["transport"], "direct");
+        assert_eq!(boot_call["payload"]["queue_timeout_sec"], 180);
+        assert_eq!(boot_call["payload"]["queue_retries"], 3);
+
+        let attach_call = calls.iter().find(|c| c["action"] == "attach").expect("attach recorded");
+        assert_eq!(attach_call["payload"]["link"], raw_url);
+        assert_eq!(attach_call["payload"]["slot"], "2");
+        assert_eq!(attach_call["payload"]["force"], true);
+
+        // Verify `:attach <url>` in shell prompt redacts command history!
+        app.prompt.set(format!(":attach {} -s 2", raw_url));
+        app.submit_prompt();
+        assert!(!app.cmd_history.last().unwrap().contains(secret_tok));
+        assert!(!app.cmd_history.last().unwrap().contains(secret_qs));
+
+        // Verify error toast & activity feed also redact proxy URL tokens defensively
+        app.notify(format!("Attach failed: {}", raw_url), true);
+        assert!(!app.toast.as_ref().unwrap().text.contains(secret_tok));
+        assert!(!app.toast.as_ref().unwrap().text.contains(secret_qs));
+
+        bridge.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v12_loss_sparkline_parser_scientific_nan_inf_huge_and_bounded() {
+        let mut metrics = JobMetricsState::default();
+
+        // Standard + scientific notation + percentage + JSON-style
+        metrics.ingest_line("Epoch 1 | loss=0.8421 train_loss=0.91 val_loss=0.77 acc=88.5% lr=1.2e-4");
+        metrics.ingest_line(r#"{"loss": 4.25e-1, "val_acc": 0.912, "lr": 3.5E-05}"#);
+
+        assert_eq!(metrics.series["loss"].len(), 2);
+        assert!((metrics.series["loss"][0] - 0.8421).abs() < 1e-6);
+        assert!((metrics.series["loss"][1] - 0.425).abs() < 1e-6);
+        assert!((metrics.series["lr"][0] - 1.2e-4).abs() < 1e-9);
+        assert!((metrics.series["lr"][1] - 3.5e-5).abs() < 1e-9);
+        assert!((metrics.series["acc"][0] - 88.5).abs() < 1e-6);
+        assert!((metrics.series["val_acc"][0] - 0.912).abs() < 1e-6);
+
+        // NaN, Inf, -Inf, overflow (1e309), and junk tokens MUST NOT enter numeric series or panic
+        metrics.ingest_line("Epoch 3 | loss=NaN val_loss=inf train_loss=-inf lr=1e309 acc=abc123");
+        assert_eq!(metrics.series["loss"].len(), 2); // NaN rejected from deque
+        assert!(metrics.latest_values["loss"].is_nan());
+        assert!(metrics.latest_values["val_loss"].is_infinite());
+        assert!(metrics.latest_values["train_loss"].is_infinite());
+        assert!(metrics.latest_values["lr"].is_infinite());
+
+        let sp = metrics.sparkline_data().expect("sparkline still valid from finite points");
+        assert_eq!(sp.key, "loss");
+        assert_eq!(sp.bars.len(), 2);
+        assert!(sp.bars.iter().all(|&b| (1..=100).contains(&b)));
+
+        // Extreme finite range [-1e308, 1e308] where max - min overflows f64 -> no panic!
+        let mut huge = JobMetricsState::default();
+        huge.ingest_line("loss=-1e308");
+        huge.ingest_line("loss=1e308");
+        let sp_huge = huge.sparkline_data().expect("huge finite span scales safely");
+        assert_eq!(sp_huge.bars, vec![1, 100]);
+
+        // Constant series scales cleanly to midpoint
+        let mut flat = JobMetricsState::default();
+        flat.ingest_line("loss=0.5");
+        flat.ingest_line("loss=0.5");
+        let sp_flat = flat.sparkline_data().unwrap();
+        assert_eq!(sp_flat.bars, vec![51, 51]);
+
+        // Bounded rolling deque capped at MAX_METRIC_POINTS (60)
+        let mut bounded = JobMetricsState::default();
+        for step in 0..100 {
+            bounded.ingest_line(&format!("step={} loss={:.4}", step, 1.0 / (step as f64 + 1.0)));
+        }
+        assert_eq!(bounded.series["loss"].len(), MAX_METRIC_POINTS);
+        assert!((bounded.series["loss"][0] - (1.0 / 41.0)).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn test_v12_loss_sparkline_renders_in_f3_jobs_and_clears_on_job_switch() {
+        use crate::worker::{JobInfo, LogChunk};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = std::env::temp_dir().join(format!("kgsh_v12_spark_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let bridge = PythonBridge::discover(None);
+        let mut app = App::new(dir.clone(), "1".into(), bridge, tx);
+        app.apply_preset(Preset::Jobs);
+
+        app.handle_msg(AppMsg::MonitorOk {
+            slot: "1".into(),
+            rtt_ms: 15.0,
+            payload: MonitorPayload {
+                jobs: vec![
+                    JobInfo {
+                        job_id: "job_a".into(),
+                        name: "train_a".into(),
+                        status: "running".into(),
+                        started_at: 20.0,
+                        ..Default::default()
+                    },
+                    JobInfo {
+                        job_id: "job_b".into(),
+                        name: "train_b".into(),
+                        status: "completed".into(),
+                        started_at: 10.0,
+                        ..Default::default()
+                    },
+                ],
+                log_chunk: Some(LogChunk {
+                    chunk: "ep=1 loss=0.90 lr=1.2e-4\nep=2 loss=0.55 val_loss=0.61 acc=0.89\nep=3 loss=NaN\n".into(),
+                    next_offset: 90,
+                    replace: true,
+                }),
+                ..Default::default()
+            },
+        });
+
+        let mut term = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("METRICS"));
+        assert!(screen.contains("loss=NaN"));
+        assert!(screen.contains("val_loss=0.6100"));
+        assert!(screen.contains("lr=1.20e-4"));
+
+        // Switching selected job clears old job's metrics
+        app.handle_key(ke(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.selected_job_id, "job_b");
+        assert!(!app.job_metrics.has_any());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_v12_copilot_shell_modes_alt123_and_human_ctrl_c_isolation() {
+        use crate::worker::PtyLive;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!("kgsh_v12_copilot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let bridge = PythonBridge::discover(None);
+        let mut app = App::new(dir.clone(), "1".into(), bridge, tx);
+
+        app.push_activity(ActivityEvent {
+            ts: 1.0,
+            slot: "1".into(),
+            caller: "tui".into(),
+            kind: "term_exec".into(),
+            summary: "$ human_tui_cmd".into(),
+            detail: "human_tui_output".into(),
+            exit_code: Some(0),
+            ..Default::default()
+        });
+        app.push_activity(ActivityEvent {
+            ts: 2.0,
+            slot: "1".into(),
+            caller: "shell".into(),
+            kind: "term_exec".into(),
+            summary: "$ human_shell_cmd".into(),
+            detail: "human_shell_output".into(),
+            exit_code: Some(0),
+            ..Default::default()
+        });
+        app.push_activity(ActivityEvent {
+            ts: 3.0,
+            slot: "1".into(),
+            caller: "mcp".into(),
+            kind: "term_exec".into(),
+            summary: "$ agent_mcp_cmd".into(),
+            detail: "agent_mcp_output".into(),
+            exit_code: Some(0),
+            ..Default::default()
+        });
+
+        // Worker reports ONLY Agent PTY running (`default` session); Human `running_exec` must stay None!
+        let mut live_map = BTreeMap::new();
+        live_map.insert(
+            "default".to_string(),
+            PtyLive {
+                running: true,
+                session: "default".into(),
+                command: "python3 agent_eval.py".into(),
+                elapsed_sec: 4.2,
+                output: "AGENT_LIVE_STREAM_LINE".into(),
+            },
+        );
+        app.handle_msg(AppMsg::MonitorOk {
+            slot: "1".into(),
+            rtt_ms: 14.0,
+            payload: MonitorPayload {
+                pty_sessions_live: live_map,
+                ..Default::default()
+            },
+        });
+        assert!(app.running_exec.is_none());
+        assert!(app.agent_live_exec.is_some());
+
+        let mut term = Terminal::new(TestBackend::new(140, 32)).unwrap();
+
+        // Alt+1 Unified shows both Human & Agent activities + Agent Live
+        assert_eq!(app.shell_view_mode, ShellViewMode::Unified);
+        assert_eq!(app.visible_shell_activities().len(), 3);
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let unified_txt: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(unified_txt.contains("[Alt+1 Unified]"));
+        assert!(unified_txt.contains("human_tui_cmd"));
+        assert!(unified_txt.contains("agent_mcp_cmd"));
+        assert!(unified_txt.contains("AGENT_LIVE_STREAM_LINE"));
+
+        // Alt+2 Human filters strictly to caller == "tui" || "shell" and hides Agent Live output
+        app.handle_key(ke(KeyCode::Char('2'), KeyModifiers::ALT));
+        assert_eq!(app.shell_view_mode, ShellViewMode::Human);
+        assert_eq!(app.visible_shell_activities().len(), 2);
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let human_txt: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(human_txt.contains("[Alt+2 Human]"));
+        assert!(human_txt.contains("human_tui_cmd"));
+        assert!(human_txt.contains("human_shell_cmd"));
+        assert!(!human_txt.contains("agent_mcp_cmd"));
+        assert!(!human_txt.contains("AGENT_LIVE_STREAM_LINE"));
+
+        // Alt+3 Agent Live filters strictly to caller == "mcp" + shows Agent PTY live output
+        app.handle_key(ke(KeyCode::Char('3'), KeyModifiers::ALT));
+        assert_eq!(app.shell_view_mode, ShellViewMode::AgentLive);
+        assert_eq!(app.visible_shell_activities().len(), 1);
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let agent_txt: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(agent_txt.contains("[Alt+3 Agent Live]"));
+        assert!(agent_txt.contains("agent_mcp_cmd"));
+        assert!(agent_txt.contains("AGENT_LIVE_STREAM_LINE"));
+        assert!(!agent_txt.contains("human_tui_cmd"));
+        assert!(!agent_txt.contains("human_shell_cmd"));
+
+        // Pressing Ctrl+C in AgentLive view with no Human running_exec MUST NOT trigger interrupt!
+        app.toast = None;
+        app.input_focus = InputFocus::None;
+        app.handle_key(ke(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.toast.is_none());
+        assert!(app.agent_live_exec.is_some());
+
+        // Alt+1 returns to Unified
+        app.handle_key(ke(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert_eq!(app.shell_view_mode, ShellViewMode::Unified);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_v12_proactive_disk_ram_warnings_and_oom_diagnostics_render() {
+        use crate::worker::{DiagnosticInfo, DiskInfo, JobInfo, RamInfo};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = std::env::temp_dir().join(format!("kgsh_v12_diag_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let bridge = PythonBridge::discover(None);
+        let mut app = App::new(dir.clone(), "1".into(), bridge, tx);
+
+        app.handle_msg(AppMsg::MonitorOk {
+            slot: "1".into(),
+            rtt_ms: 21.0,
+            payload: MonitorPayload {
+                status: WorkerStatus {
+                    ram: RamInfo { used_gb: 28.0, total_gb: 31.4 },
+                    disk_working: DiskInfo { used_gb: 16.8, free_gb: 2.7, total_gb: 19.5 },
+                    cgroup_ram_pct: 89.2,
+                    disk_working_pct: 86.2,
+                    diagnostics: Some(DiagnosticInfo {
+                        code: "CUDA_VRAM_OOM".into(),
+                        message: "CUDA out of memory".into(),
+                        severity: "critical".into(),
+                    }),
+                    ..Default::default()
+                },
+                jobs: vec![JobInfo {
+                    job_id: "job_oom".into(),
+                    name: "train_xl".into(),
+                    status: "failed".into(),
+                    runtime_sec: 45.0,
+                    started_at: 100.0,
+                    diagnostics: Some(DiagnosticInfo {
+                        code: "HOST_RAM_OOM".into(),
+                        message: "Process killed by cgroup OOM (exit 137)".into(),
+                        severity: "critical".into(),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        });
+
+        let mut term = Terminal::new(TestBackend::new(160, 32)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let cockpit: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(cockpit.contains("RAM 28.0/31.4G (89%!)"));
+        assert!(cockpit.contains("Disk 16.8/19.5G (86%!)"));
+        assert!(cockpit.contains("[CUDA_VRAM_OOM]"));
+        // Verify amber WARN color on Disk >= 85% and RAM >= 88% in telemetry row (y=1)
+        let row1_has_warn = (0..160u16).any(|x| {
+            buf.cell((x, 1))
+                .map(|c| c.fg == crate::file_icons::WARN)
+                .unwrap_or(false)
+        });
+        assert!(row1_has_warn, "expected amber WARN highlight on Disk>=85% / RAM>=88%");
+
+        // Verify red ERR color when Disk >= 95% and WORKING_DISK_FULL diagnostic badge renders
+        app.worker_status.disk_working_pct = 98.4;
+        app.worker_status.diagnostics = Some(DiagnosticInfo {
+            code: "WORKING_DISK_FULL".into(),
+            message: "/kaggle/working almost full".into(),
+            severity: "critical".into(),
+        });
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let buf_crit = term.backend().buffer();
+        let cockpit_crit: String = buf_crit.content.iter().map(|c| c.symbol()).collect();
+        assert!(cockpit_crit.contains("(98%!)"));
+        assert!(cockpit_crit.contains("[WORKING_DISK_FULL]"));
+        let row1_has_err = (0..160u16).any(|x| {
+            buf_crit
+                .cell((x, 1))
+                .map(|c| c.fg == crate::file_icons::ERR)
+                .unwrap_or(false)
+        });
+        assert!(row1_has_err, "expected red ERR highlight on Disk>=95% / critical diagnostic");
+
+        // Verify F3 Jobs view shows per-job HOST_RAM_OOM diagnostic banner & table badge
+        app.apply_preset(Preset::Jobs);
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let jobs_screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(jobs_screen.contains("[HOST_RAM_OOM]"));
+        assert!(jobs_screen.contains("cgroup OOM"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

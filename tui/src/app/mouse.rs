@@ -494,6 +494,7 @@ impl App {
                     self.selected_job_id = self.jobs[rel].job_id.clone();
                     self.log_offset = 0;
                     self.raw_log_lines.clear();
+                    self.job_metrics.clear();
                 }
             }
             PaneKind::HubList if rel < hub_len => {
@@ -605,6 +606,11 @@ impl App {
             "workers-tab-1" => {
                 if let Some(Modal::Workers(ref mut w)) = self.modal {
                     w.tab = 1;
+                }
+            }
+            "workers-tab-2" => {
+                if let Some(Modal::Workers(ref mut w)) = self.modal {
+                    w.tab = 2;
                 }
             }
             "drawer-open" => self.execute_context_action("open"),

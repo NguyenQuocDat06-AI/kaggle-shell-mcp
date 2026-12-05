@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import inspect
 import io
 import json
 import os
+import re
 import signal
 import sys
+import urllib.parse
 from typing import Any, BinaryIO
 
+from . import attach as _attach
+from . import launcher as _launcher
+from .attach import redact_proxy_url
 from .batch import read_batch_logs_windowed
 from .client import WorkerClient, WorkerSessionStoppedError
 from .config import (
@@ -29,6 +35,72 @@ from .kaggle_hub import (
 )
 from .launcher import launch_workers_multi, normalize_str_list, shutdown_slot
 from .quota import fetch_quota_summary
+
+_VALID_TRANSPORTS = frozenset({"auto", "direct", "cloudflare", "tailscale", "iroh"})
+_LINK_PATH_TOKEN_RE = re.compile(r"/k/[^/\s?#]+/([^/\s?#]+)")
+
+
+def _extract_link_secrets(link: str) -> tuple[str, ...]:
+    """Extract proxy path/query tokens from a raw URL for defense-in-depth redaction."""
+    raw = str(link or "").strip()
+    if not raw:
+        return ()
+    found: list[str] = []
+    parsed = urllib.parse.urlsplit(raw)
+    m = _LINK_PATH_TOKEN_RE.search(parsed.path or "")
+    if m and m.group(1):
+        found.append(m.group(1))
+    for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+        if k.lower() in {"token", "access_token", "auth", "key"} and v:
+            found.append(v)
+    return tuple(found)
+
+
+def _redact_data(obj: Any, *, extra_secrets: tuple[str, ...] = ()) -> Any:
+    """Recursively scrub proxy tokens and worker_token from JSON-like bridge payloads."""
+    if isinstance(obj, str):
+        return redact_proxy_url(obj, extra_secrets=extra_secrets)
+    if isinstance(obj, dict):
+        return {
+            k: _redact_data(v, extra_secrets=extra_secrets)
+            for k, v in obj.items()
+            if str(k).lower() != "worker_token"
+        }
+    if isinstance(obj, list):
+        return [_redact_data(v, extra_secrets=extra_secrets) for v in obj]
+    if isinstance(obj, tuple):
+        return [_redact_data(v, extra_secrets=extra_secrets) for v in obj]
+    return obj
+
+
+def _supported_boot_kwargs(fn: Any) -> set[str] | None:
+    """Return accepted keyword arg names for `launch_workers_multi`, or None if `**kwargs`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return set()
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if fn is _launcher.launch_workers_multi:
+        try:
+            worker_sig = inspect.signature(_launcher.launch_worker)
+        except (TypeError, ValueError):
+            return set(params.keys())
+        worker_params = worker_sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in worker_params.values()):
+            return None
+        return set(params.keys()) | set(worker_params.keys())
+    if has_var_kw:
+        return None
+    return set(params.keys())
+
+
+def _parse_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    if isinstance(val, str) and not val.strip():
+        return 0
+    return max(0, int(val))
 
 
 def dispatch_bridge_action(action: str, payload: dict[str, Any]) -> Any:
@@ -58,6 +130,39 @@ def dispatch_bridge_action(action: str, payload: dict[str, Any]) -> Any:
             "ts_url": updated.ts_url,
             "base_url": updated.base_url,
         }
+
+    if act == "attach":
+        link = str(payload.get("link") or "").strip()
+        if not link:
+            raise ValueError("Attach link must not be empty.")
+        slot = normalize_slot(str(payload.get("slot") or "1"))
+        force = bool(payload.get("force", False))
+        extra_secrets = _extract_link_secrets(link)
+        attach_fn = _attach.attach_session
+        attach_kwargs: dict[str, Any] = {
+            "slot": slot,
+            "force": force,
+        }
+        try:
+            attach_sig = inspect.signature(attach_fn)
+            attach_params = attach_sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in attach_params.values())
+        except (TypeError, ValueError):
+            attach_params = {}
+            accepts_var_kw = False
+        if accepts_var_kw or "caller" in attach_params:
+            attach_kwargs["caller"] = "tui"
+        if payload.get("wait_ready_sec") is not None and (
+            accepts_var_kw or "wait_ready_sec" in attach_params
+        ):
+            attach_kwargs["wait_ready_sec"] = max(5.0, float(payload["wait_ready_sec"]))
+        try:
+            res = attach_fn(link, **attach_kwargs)
+        except ValueError as exc:
+            raise ValueError(redact_proxy_url(str(exc), extra_secrets=extra_secrets)) from None
+        except Exception as exc:
+            raise RuntimeError(redact_proxy_url(str(exc), extra_secrets=extra_secrets)) from None
+        return _redact_data(res, extra_secrets=extra_secrets)
 
     if act == "down":
         slot = normalize_slot(str(payload.get("slot") or "1"))
@@ -90,18 +195,41 @@ def dispatch_bridge_action(action: str, payload: dict[str, Any]) -> Any:
         idle = max(0, int(payload.get("idle_timeout_min") or 0))
         chain = bool(payload.get("chain_previous_output", False))
         wait_sec = max(30, int(payload.get("wait_ready_sec") or 240))
-        return launch_workers_multi(
-            settings=settings,
-            slots=slots,
-            gpu=acc.lower() != "cpu",
-            accelerator=acc,
-            idle_timeout_min=idle,
-            mount_datasets=ds or None,
-            mount_models=mdls or None,
-            competition=comp,
-            chain_previous_output=chain,
-            wait_ready_sec=wait_sec,
-        )
+        boot_kwargs: dict[str, Any] = {
+            "settings": settings,
+            "slots": slots,
+            "gpu": acc.lower() != "cpu",
+            "accelerator": acc,
+            "idle_timeout_min": idle,
+            "mount_datasets": ds or None,
+            "mount_models": mdls or None,
+            "competition": comp,
+            "chain_previous_output": chain,
+            "wait_ready_sec": wait_sec,
+        }
+        optional_boot: dict[str, Any] = {}
+        raw_transport = str(payload.get("transport") or "").strip().lower()
+        if raw_transport:
+            if raw_transport not in _VALID_TRANSPORTS:
+                raise ValueError(f"Unsupported transport: {raw_transport!r}")
+            optional_boot["transport"] = raw_transport
+        if "queue_timeout_sec" in payload and payload.get("queue_timeout_sec") is not None:
+            optional_boot["queue_timeout_sec"] = _parse_nonneg_int(payload.get("queue_timeout_sec"))
+        if "queue_retries" in payload and payload.get("queue_retries") is not None:
+            optional_boot["queue_retries"] = min(3, _parse_nonneg_int(payload.get("queue_retries")))
+
+        supported = _supported_boot_kwargs(launch_workers_multi)
+        for key, val in optional_boot.items():
+            if supported is None or key in supported:
+                boot_kwargs[key] = val
+
+        try:
+            res = launch_workers_multi(**boot_kwargs)
+        except ValueError as exc:
+            raise ValueError(redact_proxy_url(str(exc))) from None
+        except Exception as exc:
+            raise RuntimeError(redact_proxy_url(str(exc))) from None
+        return _redact_data(res)
 
     if act == "hub_search":
         return search_kaggle_hub(
@@ -252,7 +380,8 @@ def run_daemon(
                 resp: dict[str, Any] = {"id": req_id, "ok": True, "data": data}
                 encoded = (json.dumps(resp, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
             except Exception as exc:
-                err_resp = {"id": req_id, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                safe_err = redact_proxy_url(f"{type(exc).__name__}: {exc}")
+                err_resp = {"id": req_id, "ok": False, "error": safe_err}
                 encoded = (json.dumps(err_resp, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
 
             try:
@@ -302,8 +431,9 @@ def main(argv: list[str] | None = None) -> int:
         real_stdout.flush()
         return 0
     except Exception as exc:
+        safe_err = redact_proxy_url(f"{type(exc).__name__}: {exc}")
         real_stdout.write(
-            json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=True) + "\n"
+            json.dumps({"ok": False, "error": safe_err}, ensure_ascii=True) + "\n"
         )
         real_stdout.flush()
         return 1

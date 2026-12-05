@@ -153,7 +153,21 @@ fn render_workers_modal(f: &mut Frame, app: &mut App, m: &WorkersModalState, are
             Style::default().fg(MUTED)
         },
     );
-    tab_spans.push(Span::styled("(Tab switches · Click tab)", Style::default().fg(MUTED)));
+    text_btn(
+        &mut app.rects,
+        &mut tab_spans,
+        &mut tx,
+        ty,
+        tmax,
+        "workers-tab-2",
+        "3 Quick Attach",
+        if m.tab == 2 {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(MUTED)
+        },
+    );
+    tab_spans.push(Span::styled("(Tab / Alt+←→)", Style::default().fg(MUTED)));
     f.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
 
     if m.tab == 0 {
@@ -220,27 +234,88 @@ fn render_workers_modal(f: &mut Frame, app: &mut App, m: &WorkersModalState, are
                 .style(Style::default().fg(MUTED)),
             v[2],
         );
-    } else {
+    } else if m.tab == 1 {
         let prof_lbl = if m.profile_idx == 0 {
             "(none — ←/→ select saved profile)".into()
         } else {
             m.profiles.get(m.profile_idx - 1).map(|p| format!("{} ({})", p.name, p.accelerator)).unwrap_or_default()
         };
+        let transport_lbl = TRANSPORTS
+            .get(m.transport_idx)
+            .map(|(_, lbl)| *lbl)
+            .unwrap_or("Auto (Recommended)");
         let lines = vec![
             Line::raw(""),
             field_line("Saved Profile (←/→)", &prof_lbl, m.field_idx == 0),
             field_line_tf("Save As Name (^S/^D)", &m.profile_name, m.field_idx == 1),
             field_line("Accelerator (←/→)", ACCELERATORS[m.acc_idx].1, m.field_idx == 2),
-            field_line_tf("Target Slot(s)", &m.slots, m.field_idx == 3),
-            field_line_tf("Datasets (csv)", &m.datasets, m.field_idx == 4),
-            field_line_tf("Models (csv)", &m.models, m.field_idx == 5),
-            field_line_tf("Competition Slug", &m.competition, m.field_idx == 6),
-            field_line_tf("Idle AutoStop (min)", &m.idle_min, m.field_idx == 7),
-            Line::from(format!("Chain Previous Output: [{}] (Space on Accelerator)", if m.chain_prev { "x" } else { " " })),
+            field_line("Transport (←/→)", transport_lbl, m.field_idx == 3),
+            field_line_tf("Target Slot(s)", &m.slots, m.field_idx == 4),
+            field_line_tf("Datasets (csv)", &m.datasets, m.field_idx == 5),
+            field_line_tf("Models (csv)", &m.models, m.field_idx == 6),
+            field_line_tf("Competition Slug", &m.competition, m.field_idx == 7),
+            field_line_tf("Idle AutoStop (min)", &m.idle_min, m.field_idx == 8),
+            field_line_tf("Queue Retry(sec/try)", &m.queue_retry, m.field_idx == 9),
+            Line::from(format!(
+                "Chain Previous Output: [{}] (Space on Accelerator · Queue Retry e.g. 180/3)",
+                if m.chain_prev { "x" } else { " " }
+            )),
             Line::raw(""),
             Line::from(Span::styled(" ↑↓ Field   Tab Switch Tab   ^S Save Profile   ^D Del   Enter Launch   Esc Close", Style::default().fg(MUTED))),
         ];
         f.render_widget(Paragraph::new(lines), chunks[1]);
+    } else {
+        let force_lbl = if m.attach_force {
+            "[x] Yes — overwrite active slot"
+        } else {
+            "[ ] No — protect active slot"
+        };
+        let preview_line = if m.attach_url.value.trim().is_empty() {
+            Line::from(Span::styled(
+                " Paste a Kaggle Interactive Notebook Jupyter Proxy URL (bypasses commit queue & Cloudflare).",
+                Style::default().fg(MUTED),
+            ))
+        } else {
+            let safe_preview = truncate_middle(&redact_proxy_url(m.attach_url.value.trim()), 72);
+            Line::from(vec![
+                Span::styled(" Token-scrubbed target: ", Style::default().fg(MUTED)),
+                Span::styled(safe_preview, Style::default().fg(OK)),
+            ])
+        };
+        let lines = vec![
+            Line::raw(""),
+            preview_line,
+            Line::raw(""),
+            field_line_tf("Jupyter Proxy URL", &m.attach_url, m.attach_field_idx == 0),
+            field_line_tf("Target Slot", &m.attach_slot, m.attach_field_idx == 1),
+            field_line("Force Replace (Spc)", force_lbl, m.attach_field_idx == 2),
+            Line::raw(""),
+            Line::from(Span::styled(
+                " Tip: Open a Kaggle Interactive Notebook, copy its jupyter-proxy URL, paste here & press Enter.",
+                Style::default().fg(MUTED),
+            )),
+            Line::raw(""),
+            Line::from(Span::styled(
+                " ↑↓ Field   Space Toggle Force   Tab Switch Tab   Enter Attach Now   Esc Close",
+                Style::default().fg(MUTED),
+            )),
+        ];
+        f.render_widget(Paragraph::new(lines), chunks[1]);
+        if m.attach_field_idx == 0 && chunks[1].height >= 4 {
+            let vis = display_width_up_to(&m.attach_url.value, m.attach_url.cursor) as u16;
+            let cx = chunks[1]
+                .x
+                .saturating_add(23 + vis)
+                .min(chunks[1].x + chunks[1].width.saturating_sub(1));
+            f.set_cursor_position((cx, chunks[1].y + 3));
+        } else if m.attach_field_idx == 1 && chunks[1].height >= 5 {
+            let vis = display_width_up_to(&m.attach_slot.value, m.attach_slot.cursor) as u16;
+            let cx = chunks[1]
+                .x
+                .saturating_add(23 + vis)
+                .min(chunks[1].x + chunks[1].width.saturating_sub(1));
+            f.set_cursor_position((cx, chunks[1].y + 4));
+        }
     }
 }
 
@@ -586,7 +661,8 @@ fn render_help_modal(f: &mut Frame, rects: &mut UiRects, active: &PaneKind, area
         PaneKind::Shell => vec![
             "Shell Panel:",
             "  i / Enter        Enter INPUT mode (:run <cmd> / Alt+Enter streams loops live)",
-            "  Ctrl+C           Copy selected text, or interrupt running command",
+            "  Alt+1 / 2 / 3    Co-Pilot view: Unified / Human / Agent Live (MCP)",
+            "  Ctrl+C           Copy selected text, or interrupt Human command",
             "  y / Y            Copy latest output / full shell stream",
             "  ← / → / Tab      Switch Left <-> Right pane in NAV mode",
         ],
@@ -626,7 +702,7 @@ fn render_help_modal(f: &mut Frame, rects: &mut UiRects, active: &PaneKind, area
         Line::from("  F1..F4           Presets: Cockpit | Files | Jobs | Hub"),
         Line::from("  Shift/Ctrl+Shift Select text in Editor, Shell, Logs & Inputs (^A/^C/^X)"),
         Line::from("  Mouse Drag / F8  Drag inside content to copy clean text · F8 native select"),
-        Line::from("  Ctrl+W / F5      Workers, Cluster, Quota & Boot Profiles"),
+        Line::from("  Ctrl+W / F5      Workers, Cluster, Boot/Transport & Quick Attach"),
         Line::from("  Tab / Alt+←/→    Switch Focus LEFT <-> RIGHT"),
         Line::from("  z / m / a / ^K   Zoom 100% / Swap Content / Actions / Palette"),
         Line::raw(""),
