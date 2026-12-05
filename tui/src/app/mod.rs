@@ -15,6 +15,7 @@ use crate::worker::{CancelToken, GpuProcess, InspectResult, JobInfo, WorkerHttpC
 
 mod actions;
 mod input;
+mod metrics;
 mod mouse;
 mod selection;
 #[cfg(test)]
@@ -22,6 +23,7 @@ mod tests;
 mod text;
 mod types;
 
+pub use metrics::*;
 #[cfg(test)]
 pub use text::MAX_UNDO_HISTORY;
 pub use text::{display_width_up_to, visual_col_to_char_idx, EditorModalState, TextField};
@@ -60,6 +62,7 @@ pub struct App {
     pub mouse_capture: bool,
     pub mouse_capture_changed: bool,
     pub running_exec: Option<RunningExec>,
+    pub agent_live_exec: Option<RunningExec>,
     pub last_poll_at: Instant,
 
     // Telemetry & Session
@@ -77,6 +80,7 @@ pub struct App {
     pub staged_competition: String,
 
     // Shell state
+    pub shell_view_mode: ShellViewMode,
     pub prompt: TextField,
     pub cmd_history: Vec<String>,
     pub cmd_hist_idx: usize,
@@ -96,6 +100,7 @@ pub struct App {
     pub selected_job_id: String,
     pub log_offset: u64,
     pub raw_log_lines: VecDeque<String>,
+    pub job_metrics: JobMetricsState,
     pub log_filter: TextField,
     pub logs_paused: bool,
     pub log_scroll: usize,
@@ -164,6 +169,7 @@ impl App {
             mouse_capture: true,
             mouse_capture_changed: false,
             running_exec: None,
+            agent_live_exec: None,
             last_poll_at: Instant::now() - Duration::from_secs(5),
             current_slot: normalize_slot(&initial_slot),
             sessions,
@@ -177,6 +183,7 @@ impl App {
             staged_datasets: Vec::new(),
             staged_models: Vec::new(),
             staged_competition: String::new(),
+            shell_view_mode: ShellViewMode::Unified,
             prompt: TextField::new(""),
             cmd_history: Vec::new(),
             cmd_hist_idx: 0,
@@ -194,6 +201,7 @@ impl App {
             selected_job_id: String::new(),
             log_offset: 0,
             raw_log_lines: VecDeque::with_capacity(1500),
+            job_metrics: JobMetricsState::default(),
             log_filter: TextField::new(""),
             logs_paused: false,
             log_scroll: 0,
@@ -266,7 +274,22 @@ impl App {
     }
 
     pub fn has_live_work(&self) -> bool {
-        self.running_exec.is_some() || self.jobs.iter().any(|j| j.status == "running")
+        self.running_exec.is_some()
+            || self.agent_live_exec.is_some()
+            || self.jobs.iter().any(|j| j.status == "running")
+    }
+
+    pub fn visible_shell_activities(&self) -> Vec<&ActivityEvent> {
+        self.activities
+            .iter()
+            .filter(|ev| match self.shell_view_mode {
+                ShellViewMode::Unified => true,
+                ShellViewMode::Human => {
+                    ev.caller.eq_ignore_ascii_case("tui") || ev.caller.eq_ignore_ascii_case("shell")
+                }
+                ShellViewMode::AgentLive => ev.caller.eq_ignore_ascii_case("mcp"),
+            })
+            .collect()
     }
 
     pub fn should_poll_now(&self) -> bool {
@@ -377,8 +400,9 @@ impl App {
     }
 
     pub fn notify(&mut self, text: impl Into<String>, is_err: bool) {
+        let safe = crate::worker::redact_proxy_url(&text.into());
         self.toast = Some(Toast {
-            text: text.into(),
+            text: safe,
             is_err,
             expires_at: Instant::now() + Duration::from_secs(if is_err { 5 } else { 3 }),
         });
@@ -398,7 +422,9 @@ impl App {
         }
     }
 
-    pub fn push_activity(&mut self, ev: ActivityEvent) {
+    pub fn push_activity(&mut self, mut ev: ActivityEvent) {
+        ev.summary = crate::worker::redact_proxy_url(&ev.summary);
+        ev.detail = crate::worker::redact_proxy_url(&ev.detail);
         let sig = (ev.caller.to_ascii_lowercase(), ev.summary.clone());
         if let Some(pos) = self.optimistic_dedup.iter().position(|x| x == &sig) {
             self.optimistic_dedup.remove(pos);
@@ -597,6 +623,7 @@ impl App {
                 if let Some(lc) = payload.log_chunk {
                     if lc.replace {
                         self.raw_log_lines.clear();
+                        self.job_metrics.clear();
                         self.log_offset = lc.next_offset;
                     } else if lc.next_offset > self.log_offset {
                         self.log_offset = lc.next_offset;
@@ -606,10 +633,37 @@ impl App {
                             self.raw_log_lines.pop_front();
                         }
                         self.raw_log_lines.push_back(ln.to_string());
+                        self.job_metrics.ingest_line(ln);
                     }
                     if !self.logs_paused {
                         self.log_scroll = usize::MAX;
                     }
+                }
+
+                // Track Agent PTY live session (`"agent"` or `"default"`) separately from Human `running_exec`
+                // so Co-Pilot Agent Live view NEVER hijacks Human `Ctrl+C` or TUI's `running_exec`.
+                let agent_live = payload
+                    .pty_sessions_live
+                    .get("agent")
+                    .or_else(|| payload.pty_sessions_live.get("default"))
+                    .cloned();
+                if let Some(apl) = agent_live.filter(|p| p.running) {
+                    let started = self
+                        .agent_live_exec
+                        .as_ref()
+                        .filter(|r| r.command == apl.command)
+                        .map(|r| r.started_at)
+                        .unwrap_or_else(|| {
+                            Instant::now() - Duration::from_secs_f64(apl.elapsed_sec.max(0.0))
+                        });
+                    self.agent_live_exec = Some(RunningExec {
+                        command: apl.command,
+                        started_at: started,
+                        live_output: apl.output,
+                        worker_has_live: true,
+                    });
+                } else {
+                    self.agent_live_exec = None;
                 }
 
                 let fallback_live = if payload.pty_sessions_live.is_empty() {
@@ -655,7 +709,7 @@ impl App {
                 self.poll_fail_count += 1;
                 let secs = (self.poll_fail_count * 2).min(10) as u64;
                 self.poll_backoff_until = Some(Instant::now() + Duration::from_secs(secs));
-                self.status_line = format!("Connecting: {}", message);
+                self.status_line = format!("Connecting: {}", crate::worker::redact_proxy_url(&message));
                 let is_attached = self.active_session().map(|s| s.attached).unwrap_or(false);
                 if tunnel_down && self.poll_fail_count == 1 && !is_attached {
                     self.spawn_refresh_endpoint(slot);
@@ -679,8 +733,10 @@ impl App {
                 }
                 self.status_line = format!("Batch · {}", status);
                 self.raw_log_lines.clear();
+                self.job_metrics.clear();
                 for ln in logs.lines() {
                     self.raw_log_lines.push_back(ln.to_string());
+                    self.job_metrics.ingest_line(ln);
                 }
             }
             AppMsg::QuotaOk(q) => {
@@ -694,9 +750,16 @@ impl App {
                 self.poll_fail_count = 0;
                 self.poll_backoff_until = None;
                 self.conduit.trigger_rx("kaggle_up", &self.current_slot, "READY", 0.0);
-                self.notify(msg, false);
+                self.notify(crate::worker::redact_proxy_url(&msg), false);
                 self.flush_local_activities();
                 self.poll_tick();
+            }
+            AppMsg::AttachDone { slot, msg } => {
+                self.sessions = load_all_sessions(&self.state_dir);
+                self.switch_slot(slot.clone());
+                self.conduit.trigger_rx("kaggle_attach", &slot, "ATTACHED", 0.0);
+                self.notify(crate::worker::redact_proxy_url(&msg), false);
+                self.flush_local_activities();
             }
             AppMsg::ExecDone { slot, cmd, res } => {
                 self.running_exec = None;
@@ -728,6 +791,7 @@ impl App {
                     self.selected_job_id = jid;
                     self.log_offset = 0;
                     self.raw_log_lines.clear();
+                    self.job_metrics.clear();
                 }
                 self.notify(msg, false);
                 self.poll_tick();
@@ -928,7 +992,7 @@ impl App {
                 }
             }
             AppMsg::Toast { text, is_err } => {
-                self.notify(text, is_err);
+                self.notify(crate::worker::redact_proxy_url(&text), is_err);
             }
         }
     }
@@ -959,8 +1023,8 @@ impl App {
 
     pub fn open_workers_modal(&mut self, tab: usize) {
         let profiles = load_profiles(&self.state_dir);
-        self.modal = Some(Modal::Workers(WorkersModalState {
-            tab,
+        self.modal = Some(Modal::Workers(Box::new(WorkersModalState {
+            tab: tab.min(2),
             cluster_rows: Vec::new(),
             cluster_selected: 0,
             cluster_loading: true,
@@ -968,14 +1032,20 @@ impl App {
             profile_idx: 0,
             profile_name: TextField::new(""),
             acc_idx: 0,
+            transport_idx: 0,
             slots: TextField::new(self.current_slot.clone()),
             datasets: TextField::new(self.staged_datasets.join(", ")),
             models: TextField::new(self.staged_models.join(", ")),
             competition: TextField::new(self.staged_competition.clone()),
             idle_min: TextField::new("0"),
+            queue_retry: TextField::new(""),
             chain_prev: false,
             field_idx: 0,
-        }));
+            attach_url: TextField::new(""),
+            attach_slot: TextField::new(self.current_slot.clone()),
+            attach_force: false,
+            attach_field_idx: 0,
+        })));
         self.spawn_cluster_probe();
         self.spawn_quota();
     }
@@ -1144,6 +1214,8 @@ impl App {
         self.selected_job_id.clear();
         self.log_offset = 0;
         self.raw_log_lines.clear();
+        self.job_metrics.clear();
+        self.agent_live_exec = None;
         self.jobs.clear();
         self.gpu_procs.clear();
         self.poll_in_flight.clear();
@@ -1291,7 +1363,8 @@ pub fn filtered_palette_items(query: &str) -> Vec<(&'static str, &'static str, &
         ("Preset F3: Jobs & GPU VRAM | Logs", "Jobs, Live Logs & nvidia-smi processes", "jobs"),
         ("Preset F4: Kaggle Hub | Inspector", "Datasets, Competitions, Models & Kernels", "hub"),
         ("Workers: Cluster & Quota (Ctrl+W)", "Switch/stop slots + weekly quota", "workers"),
-        ("Workers: Boot New VM / Profiles (F5)", "Launch GPU/TPU/CPU + saved presets", "boot"),
+        ("Workers: Boot New VM / Profiles (F5)", "Launch GPU/TPU/CPU + transport & presets", "boot"),
+        ("Workers: Quick Attach Notebook URL", "Paste Kaggle Jupyter Proxy URL in-TUI", "attach"),
         ("Swap Active Panel Content (m)", "Assign Shell, Local, Remote /tmp, Jobs, Hub...", "swap"),
         ("Toggle Panel Zoom 100% (z)", "Maximize active panel or restore Dual-Panel", "zoom"),
         ("Toggle Preview Drawer (v)", "Inspect selected file below Dual-Panel", "preview"),

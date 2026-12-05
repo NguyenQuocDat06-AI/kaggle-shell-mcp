@@ -149,7 +149,7 @@ fn action_timeout(action: &str) -> Duration {
     match action {
         "boot" => Duration::from_secs(360),
         "hub_download" => Duration::from_secs(300),
-        "down" | "submit_csv" => Duration::from_secs(120),
+        "attach" | "down" | "submit_csv" => Duration::from_secs(120),
         _ => Duration::from_secs(90),
     }
 }

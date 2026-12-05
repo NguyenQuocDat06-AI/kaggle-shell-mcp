@@ -167,7 +167,13 @@ async fn main() -> Result<()> {
                     }
                 }
                 // Only redraw on animation tick when telemetry/plasma pulse/tasks or running exec are active
-                if app.modal.is_none() && (app.show_telemetry || app.conduit.state_kind != "idle" || !app.active_tasks.is_empty() || app.running_exec.is_some()) {
+                if app.modal.is_none()
+                    && (app.show_telemetry
+                        || app.conduit.state_kind != "idle"
+                        || !app.active_tasks.is_empty()
+                        || app.running_exec.is_some()
+                        || app.agent_live_exec.is_some())
+                {
                     needs_redraw = true;
                 }
             }

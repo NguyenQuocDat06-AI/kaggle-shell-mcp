@@ -403,3 +403,221 @@ def test_attached_session_down_and_refresh_endpoint_without_kaggle_creds(monkeyp
         bridge.dispatch_bridge_action("refresh_endpoint", {"slot": "2"})
 
 
+def test_bridge_attach_action_without_creds_and_redacts_tokens(monkeypatch) -> None:
+    """`attach` works without Kaggle API creds and scrubs proxy tokens from output & errors."""
+    import pytest
+
+    from kaggle_mcp import attach
+
+    def fail_load_settings():
+        raise RuntimeError("Missing Kaggle credentials")
+
+    monkeypatch.setattr(bridge, "load_settings", fail_load_settings)
+
+    secret_path_tok = "SUPER_SECRET_PATH_TOK_9988"
+    secret_qs_tok = "SUPER_SECRET_QS_TOK_7766"
+    raw_link = (
+        f"https://kkb-production.jupyter-proxy.kaggle.net/k/424242/{secret_path_tok}"
+        f"/proxy?token={secret_qs_tok}"
+    )
+
+    calls: list[dict] = []
+
+    def fake_attach_session(link: str, slot: str = "1", force: bool = False, *, caller: str = "cli"):
+        calls.append({"link": link, "slot": slot, "force": force, "caller": caller})
+        return {
+            "slot": slot,
+            "attached": True,
+            "session_id": "att_demo",
+            "accelerator": "NvidiaL4",
+            # Deliberately include unredacted URL & worker_token to confirm bridge scrubs defensively
+            "worker_token": "MUST_NEVER_LEAK_WORKER_TOK",
+            "endpoint": f"https://kkb-production.jupyter-proxy.kaggle.net/k/424242/{secret_path_tok}/proxy/8765",
+            "note": f"Connected with token={secret_qs_tok}",
+        }
+
+    monkeypatch.setattr(attach, "attach_session", fake_attach_session)
+
+    # Empty link rejected cleanly
+    with pytest.raises(ValueError, match="must not be empty"):
+        bridge.dispatch_bridge_action("attach", {"link": "   ", "slot": "1"})
+
+    # Valid attach succeeds without Kaggle creds and redacts all proxy tokens in output
+    res = bridge.dispatch_bridge_action("attach", {"link": raw_link, "slot": "  2 ", "force": True})
+    assert calls == [{"link": raw_link, "slot": "2", "force": True, "caller": "tui"}]
+    assert res["slot"] == "2"
+    assert res["attached"] is True
+    assert secret_path_tok not in json.dumps(res)
+    assert secret_qs_tok not in json.dumps(res)
+    assert "MUST_NEVER_LEAK_WORKER_TOK" not in json.dumps(res)
+    assert "worker_token" not in res
+    assert "/k/424242/***/proxy/8765" in res["endpoint"]
+
+    # Errors containing raw URL/tokens are redacted both in dispatch and in run_daemon wire output
+    def failing_attach(link: str, slot: str = "1", force: bool = False, *, caller: str = "cli"):
+        raise RuntimeError(f"Failed connecting to {link} (token {secret_path_tok} / {secret_qs_tok})")
+
+    monkeypatch.setattr(attach, "attach_session", failing_attach)
+    with pytest.raises(RuntimeError) as exc_info:
+        bridge.dispatch_bridge_action("attach", {"link": raw_link, "slot": "1", "force": False})
+    err_txt = str(exc_info.value)
+    assert secret_path_tok not in err_txt
+    assert secret_qs_tok not in err_txt
+    assert "***" in err_txt
+
+    # Verify daemon NDJSON error frame also never leaks proxy tokens
+    req = json.dumps({"id": 77, "action": "attach", "payload": {"link": raw_link, "slot": "1"}}) + "\n"
+    out_buf = io.BytesIO()
+    rc = bridge.run_daemon(in_stream=io.BytesIO(req.encode("utf-8")), out_stream=out_buf, detach_fds=False)
+    assert rc == 0
+    wire = out_buf.getvalue().decode("ascii")
+    assert secret_path_tok not in wire
+    assert secret_qs_tok not in wire
+    parsed = json.loads(wire.strip())
+    assert parsed["id"] == 77 and parsed["ok"] is False
+
+
+def test_bridge_boot_passes_transport_and_queue_retry_with_signature_compat(monkeypatch) -> None:
+    """`boot` forwards transport/queue retry when supported, clamps retries<=3, and degrades cleanly on legacy sig."""
+    import pytest
+
+    from kaggle_mcp.config import Settings
+
+    fake_settings = Settings(kaggle_username="demo", kaggle_secret="0123456789abcdef")
+    monkeypatch.setattr(bridge, "load_settings", lambda: fake_settings)
+
+    # 1. Post-merge signature accepting transport, queue_timeout_sec, queue_retries
+    captured_v12: list[dict] = []
+
+    def fake_launch_v12(
+        settings,
+        slots,
+        *,
+        gpu=True,
+        accelerator=None,
+        idle_timeout_min=0,
+        mount_datasets=None,
+        mount_models=None,
+        competition=None,
+        chain_previous_output=False,
+        wait_ready_sec=240,
+        transport="auto",
+        queue_timeout_sec=0,
+        queue_retries=0,
+    ):
+        captured_v12.append(
+            {
+                "slots": slots,
+                "accelerator": accelerator,
+                "transport": transport,
+                "queue_timeout_sec": queue_timeout_sec,
+                "queue_retries": queue_retries,
+            }
+        )
+        return {
+            "slot": slots[0],
+            "transport": transport,
+            "endpoint": "https://kkb-production.jupyter-proxy.kaggle.net/k/55/LEAKED_DIRECT_TOK/proxy/8765",
+        }
+
+    monkeypatch.setattr(bridge, "launch_workers_multi", fake_launch_v12)
+
+    res = bridge.dispatch_bridge_action(
+        "boot",
+        {
+            "slots": "1",
+            "accelerator": "NvidiaTeslaT4",
+            "transport": "direct",
+            "queue_timeout_sec": 180,
+            "queue_retries": 9,  # must be clamped to hard cap <= 3
+        },
+    )
+    assert captured_v12 == [
+        {
+            "slots": ["1"],
+            "accelerator": "NvidiaTeslaT4",
+            "transport": "direct",
+            "queue_timeout_sec": 180,
+            "queue_retries": 3,
+        }
+    ]
+    assert "LEAKED_DIRECT_TOK" not in json.dumps(res)
+    assert "/k/55/***/proxy/8765" in res["endpoint"]
+
+    # Invalid transport rejected cleanly
+    with pytest.raises(ValueError, match="Unsupported transport"):
+        bridge.dispatch_bridge_action("boot", {"slots": "1", "transport": "carrier_pigeon"})
+
+    # 2. Legacy signature without transport/queue_* kwargs (pre-merge safety)
+    captured_legacy: list[dict] = []
+
+    def fake_launch_legacy(
+        settings,
+        slots,
+        *,
+        gpu=True,
+        accelerator=None,
+        idle_timeout_min=0,
+        mount_datasets=None,
+        mount_models=None,
+        competition=None,
+        chain_previous_output=False,
+        wait_ready_sec=240,
+    ):
+        captured_legacy.append({"slots": slots, "accelerator": accelerator, "gpu": gpu})
+        return {"slot": slots[0], "ok": True}
+
+    monkeypatch.setattr(bridge, "launch_workers_multi", fake_launch_legacy)
+    res_legacy = bridge.dispatch_bridge_action(
+        "boot",
+        {
+            "slots": "2",
+            "accelerator": "cpu",
+            "transport": "cloudflare",
+            "queue_timeout_sec": 120,
+            "queue_retries": 2,
+        },
+    )
+    assert res_legacy == {"slot": "2", "ok": True}
+    assert captured_legacy == [{"slots": ["2"], "accelerator": "cpu", "gpu": False}]
+
+    # 3. Real launcher.launch_workers_multi (**kwargs wrapper) forwarding to current launch_worker
+    from kaggle_mcp import launcher as real_launcher
+
+    monkeypatch.setattr(bridge, "launch_workers_multi", real_launcher.launch_workers_multi)
+    captured_real_worker: list[dict] = []
+
+    def fake_legacy_launch_worker(
+        settings,
+        *,
+        gpu=True,
+        idle_timeout_min=0,
+        mount_datasets=None,
+        chain_previous_output=False,
+        wait_ready_sec=240,
+        force_new=False,
+        slot="1",
+        accelerator=None,
+        competition=None,
+        mount_models=None,
+        progress_cb=None,
+    ):
+        captured_real_worker.append({"slot": slot, "accelerator": accelerator})
+        return {"slot": slot, "ok": True}
+
+    monkeypatch.setattr(real_launcher, "launch_worker", fake_legacy_launch_worker)
+    res_real_wrap = bridge.dispatch_bridge_action(
+        "boot",
+        {
+            "slots": "1",
+            "accelerator": "NvidiaTeslaT4",
+            "transport": "direct",
+            "queue_timeout_sec": 120,
+            "queue_retries": 2,
+        },
+    )
+    assert res_real_wrap == {"slot": "1", "ok": True}
+    assert captured_real_worker == [{"slot": "1", "accelerator": "NvidiaTeslaT4"}]
+
+
+

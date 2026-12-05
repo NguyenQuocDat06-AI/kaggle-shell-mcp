@@ -1056,7 +1056,13 @@ impl App {
                             mode,
                             attached,
                             accelerator: acc,
-                            state: format!("ERR ({})", e.to_string().chars().take(14).collect::<String>()),
+                            state: format!(
+                                "ERR ({})",
+                                crate::worker::redact_proxy_url(&e.to_string())
+                                    .chars()
+                                    .take(14)
+                                    .collect::<String>()
+                            ),
                             compute: "--".into(),
                             ram: "--".into(),
                             jobs: "--".into(),
@@ -1126,8 +1132,9 @@ impl App {
         if cmd.is_empty() {
             return;
         }
-        if self.cmd_history.last().map(|s| s.as_str()) != Some(&cmd) {
-            self.cmd_history.push(cmd.clone());
+        let history_entry = crate::worker::redact_proxy_url(&cmd);
+        if self.cmd_history.last().map(|s| s.as_str()) != Some(&history_entry) {
+            self.cmd_history.push(history_entry);
         }
         self.cmd_hist_idx = self.cmd_history.len();
         self.cmd_draft.clear();
@@ -1150,6 +1157,10 @@ impl App {
             }
             ":boot" => {
                 self.open_workers_modal(1);
+                return;
+            }
+            ":attach" => {
+                self.open_workers_modal(2);
                 return;
             }
             ":sync" => {
@@ -1187,6 +1198,37 @@ impl App {
             });
             return;
         }
+        if let Some(rest) = cmd.strip_prefix(":attach ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            let mut url = String::new();
+            let mut slot = self.current_slot.clone();
+            let mut force = false;
+            let mut i = 0;
+            while i < parts.len() {
+                match parts[i] {
+                    "-s" | "--slot" if i + 1 < parts.len() => {
+                        slot = parts[i + 1].into();
+                        i += 2;
+                    }
+                    "-f" | "--force" => {
+                        force = true;
+                        i += 1;
+                    }
+                    tok => {
+                        if url.is_empty() {
+                            url = tok.into();
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            if url.is_empty() {
+                self.open_workers_modal(2);
+            } else {
+                self.spawn_attach(url, slot, force);
+            }
+            return;
+        }
         if cmd.starts_with(":up") {
             let parts: Vec<&str> = cmd.split_whitespace().collect();
             let mut acc = "NvidiaTeslaT4".to_string();
@@ -1196,6 +1238,9 @@ impl App {
             let mut comp = String::new();
             let mut idle_min = 0u32;
             let mut chain = false;
+            let mut transport = "auto".to_string();
+            let mut queue_timeout_sec = 0u32;
+            let mut queue_retries = 0u32;
             let mut i = 1;
             while i < parts.len() {
                 match parts[i] {
@@ -1205,11 +1250,25 @@ impl App {
                     "-m" | "--models" if i + 1 < parts.len() => { mdls = parts[i + 1].into(); i += 2; }
                     "--comp" if i + 1 < parts.len() => { comp = parts[i + 1].into(); i += 2; }
                     "--idle" if i + 1 < parts.len() => { idle_min = parts[i + 1].parse().unwrap_or(0); i += 2; }
+                    "-t" | "--transport" if i + 1 < parts.len() => { transport = parts[i + 1].to_ascii_lowercase(); i += 2; }
+                    "--queue-timeout" if i + 1 < parts.len() => { queue_timeout_sec = parts[i + 1].parse().unwrap_or(0); i += 2; }
+                    "--queue-retries" if i + 1 < parts.len() => { queue_retries = parts[i + 1].parse::<u32>().unwrap_or(0).min(3); i += 2; }
                     "--chain" => { chain = true; i += 1; }
                     _ => i += 1,
                 }
             }
-            self.spawn_boot(acc, slots, ds, mdls, comp, idle_min, chain);
+            self.spawn_boot(
+                acc,
+                slots,
+                ds,
+                mdls,
+                comp,
+                idle_min,
+                chain,
+                transport,
+                queue_timeout_sec,
+                queue_retries,
+            );
             return;
         }
         if let Some(jid) = cmd.strip_prefix(":kill ") {
@@ -1299,10 +1358,22 @@ impl App {
         competition: String,
         idle_min: u32,
         chain: bool,
+        transport: String,
+        queue_timeout_sec: u32,
+        queue_retries: u32,
     ) {
+        let clamped_retries = queue_retries.min(3);
+        let clean_transport = if transport.trim().is_empty() {
+            "auto".to_string()
+        } else {
+            transport.trim().to_ascii_lowercase()
+        };
         let tid = self.begin_task(format!("Boot {}", slots));
         self.conduit.trigger_tx("kaggle_up", &slots, &acc);
-        self.notify(format!("Booting slot(s) {} ({})...", slots, acc), false);
+        self.notify(
+            format!("Booting slot(s) {} ({} · {})...", slots, acc, clean_transport),
+            false,
+        );
         let bridge = self.bridge.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -1317,12 +1388,85 @@ impl App {
                         "competition": competition,
                         "idle_timeout_min": idle_min,
                         "chain_previous_output": chain,
+                        "transport": clean_transport,
+                        "queue_timeout_sec": queue_timeout_sec,
+                        "queue_retries": clamped_retries,
                     }),
                 )
                 .await
             {
-                Ok(_) => { let _ = tx.send(AppMsg::BootDone(format!("Slot(s) {} READY!", slots))); }
-                Err(e) => { let _ = tx.send(AppMsg::Toast { text: format!("Boot failed: {}", e), is_err: true }); }
+                Ok(_) => {
+                    let _ = tx.send(AppMsg::BootDone(format!("Slot(s) {} READY!", slots)));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Toast {
+                        text: format!("Boot failed: {}", crate::worker::redact_proxy_url(&e.to_string())),
+                        is_err: true,
+                    });
+                }
+            }
+            let _ = tx.send(AppMsg::TaskFinished(tid));
+        });
+    }
+
+    pub fn spawn_attach(&mut self, link: String, slot: String, force: bool) {
+        let norm_slot = normalize_slot(&slot);
+        let trimmed = link.trim().to_string();
+        if trimmed.is_empty() {
+            self.notify("Paste a Kaggle Jupyter Proxy URL first.", true);
+            return;
+        }
+        if !trimmed.to_ascii_lowercase().starts_with("https://") {
+            self.notify("Attach URL must start with https://", true);
+            return;
+        }
+        // Never include the raw proxy URL in task labels, conduit summaries, or toasts!
+        let tid = self.begin_task(format!("Attach slot {}", norm_slot));
+        self.conduit
+            .trigger_tx("kaggle_attach", &norm_slot, &format!("slot={}", norm_slot));
+        self.notify(format!("Attaching slot '{}' to interactive notebook...", norm_slot), false);
+        let bridge = self.bridge.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            match bridge
+                .call(
+                    "attach",
+                    json!({
+                        "link": trimmed,
+                        "slot": norm_slot,
+                        "force": force,
+                    }),
+                )
+                .await
+            {
+                Ok(v) => {
+                    let acc = v
+                        .get("accelerator")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("Attached");
+                    let reused = v
+                        .get("reused_existing")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    let msg = if reused {
+                        format!("Reused attached slot '{}' ({})", norm_slot, acc)
+                    } else {
+                        format!("Attached slot '{}' ({}) READY!", norm_slot, acc)
+                    };
+                    let _ = tx.send(AppMsg::AttachDone {
+                        slot: norm_slot,
+                        msg: crate::worker::redact_proxy_url(&msg),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Toast {
+                        text: format!(
+                            "Attach failed: {}",
+                            crate::worker::redact_proxy_url(&e.to_string())
+                        ),
+                        is_err: true,
+                    });
+                }
             }
             let _ = tx.send(AppMsg::TaskFinished(tid));
         });
@@ -1381,6 +1525,7 @@ impl App {
                         self.selected_job_id = j.job_id.clone();
                         self.log_offset = 0;
                         self.raw_log_lines.clear();
+                        self.job_metrics.clear();
                     }
                 }
             }
@@ -1393,6 +1538,7 @@ impl App {
                         self.selected_job_id = j.job_id.clone();
                         self.log_offset = 0;
                         self.raw_log_lines.clear();
+                        self.job_metrics.clear();
                     }
                 }
             }
@@ -1942,6 +2088,7 @@ impl App {
             "hub" => self.apply_preset(Preset::Hub),
             "workers" => self.open_workers_modal(0),
             "boot" => self.open_workers_modal(1),
+            "attach" => self.open_workers_modal(2),
             "swap" => self.modal = Some(Modal::SwapPane(0)),
             "zoom" => self.zoomed = !self.zoomed,
             "telemetry" => self.show_telemetry = !self.show_telemetry,

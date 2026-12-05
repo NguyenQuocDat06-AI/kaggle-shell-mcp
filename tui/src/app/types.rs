@@ -9,8 +9,65 @@ use crate::state::BootProfile;
 use crate::worker::{DuResult, FindMatch, FindResult, FsEntry, InspectResult, MonitorPayload, TermExecResult};
 
 pub const SLASH_COMPLETIONS: &[&str] = &[
-    ":up ", ":spawn ", ":run ", ":slot ", ":kill ", ":down", ":clear", ":du", ":sync", ":flow", ":q",
+    ":up ", ":attach ", ":spawn ", ":run ", ":slot ", ":kill ", ":down", ":clear", ":du", ":sync",
+    ":flow", ":q",
 ];
+
+pub const TRANSPORTS: &[(&str, &str)] = &[
+    ("auto", "Auto (Recommended)"),
+    ("direct", "Direct (12s Interactive Pool)"),
+    ("cloudflare", "Cloudflare (12h Headless)"),
+    ("tailscale", "Tailscale (Private Mesh)"),
+    ("iroh", "Iroh P2P (QUIC Zero-Config)"),
+];
+
+/// Parse optional `Queue Retry (sec/tries)` input (e.g. `"180/3"` or `"120"`) with hard cap `tries <= 3`.
+pub fn parse_queue_retry(raw: &str) -> (u32, u32) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (0, 0);
+    }
+    let parts: Vec<&str> = trimmed
+        .split(['/', ',', ':', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return (0, 0);
+    }
+    let sec = parts[0].parse::<u32>().unwrap_or(0);
+    if sec == 0 {
+        return (0, 0);
+    }
+    let tries = if parts.len() >= 2 {
+        parts[1].parse::<u32>().unwrap_or(0).min(3)
+    } else {
+        2
+    };
+    if tries == 0 {
+        (0, 0)
+    } else {
+        (sec, tries)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellViewMode {
+    #[default]
+    Unified,
+    Human,
+    AgentLive,
+}
+
+impl ShellViewMode {
+    pub fn pill(self) -> &'static str {
+        match self {
+            ShellViewMode::Unified => "Alt+1 Unified",
+            ShellViewMode::Human => "Alt+2 Human",
+            ShellViewMode::AgentLive => "Alt+3 Agent Live",
+        }
+    }
+}
 
 pub const ACCELERATORS: &[(&str, &str)] = &[
     ("NvidiaTeslaT4", "Dual NVIDIA Tesla T4 (2x15GB = 30GB VRAM)"),
@@ -591,13 +648,20 @@ pub struct WorkersModalState {
     pub profile_idx: usize,
     pub profile_name: TextField,
     pub acc_idx: usize,
+    pub transport_idx: usize,
     pub slots: TextField,
     pub datasets: TextField,
     pub models: TextField,
     pub competition: TextField,
     pub idle_min: TextField,
+    pub queue_retry: TextField,
     pub chain_prev: bool,
     pub field_idx: usize,
+    // Tab 2: Quick Attach
+    pub attach_url: TextField,
+    pub attach_slot: TextField,
+    pub attach_force: bool,
+    pub attach_field_idx: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -666,7 +730,7 @@ pub struct PaletteModalState {
 
 #[derive(Debug, Clone)]
 pub enum Modal {
-    Workers(WorkersModalState),
+    Workers(Box<WorkersModalState>),
     SwapPane(usize),
     ActionMenu(usize),
     SpawnJob(SpawnJobModalState),
@@ -705,6 +769,7 @@ pub struct UiRects {
     pub buttons: Vec<(Rect, String)>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum AppMsg {
     MonitorOk {
         slot: String,
@@ -728,6 +793,10 @@ pub enum AppMsg {
     QuotaOk(QuotaSummary),
     QuotaErr(String),
     BootDone(String),
+    AttachDone {
+        slot: String,
+        msg: String,
+    },
     ExecDone {
         slot: String,
         cmd: String,

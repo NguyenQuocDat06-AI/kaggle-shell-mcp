@@ -22,6 +22,7 @@ use crate::state::{ActiveSession, ActivityEvent};
 static HTML_TAG_RE: OnceLock<Regex> = OnceLock::new();
 static PROXY_PATH_RE: OnceLock<Regex> = OnceLock::new();
 static PROXY_TOKEN_QS_RE: OnceLock<Regex> = OnceLock::new();
+static AUTH_HEADER_RE: OnceLock<Regex> = OnceLock::new();
 static IDEM_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_TAR_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB in-memory Tar Bomb cap
 const MAX_STREAM_TAR_EXTRACT_BYTES: u64 = 20 * 1024 * 1024 * 1024; // 20 GiB disk-backed streaming cap
@@ -70,14 +71,18 @@ impl CancelToken {
     }
 }
 
-/// Scrub Kaggle Jupyter proxy auth tokens (`/k/<id>/<token>` and `?token=...`) from URLs/errors.
+/// Scrub Kaggle Jupyter proxy auth tokens (`/k/<id>/<token>`, `?token=...`, `Authorization:`) from URLs/errors.
 pub fn redact_proxy_url(text: &str) -> String {
     let path_re =
         PROXY_PATH_RE.get_or_init(|| Regex::new(r#"/k/([^/?#\s"']+)/([^/?#\s"']+)"#).unwrap());
-    let qs_re =
-        PROXY_TOKEN_QS_RE.get_or_init(|| Regex::new(r#"(?i)([?&]token=)([^&#\s"']+)"#).unwrap());
+    let qs_re = PROXY_TOKEN_QS_RE.get_or_init(|| {
+        Regex::new(r#"(?i)([?&](?:token|access_token|auth|key)=)([^&#\s"']+)"#).unwrap()
+    });
+    let auth_re = AUTH_HEADER_RE
+        .get_or_init(|| Regex::new(r#"(?i)(Authorization\s*:\s*(?:Bearer|token)\s+)(\S+)"#).unwrap());
     let step1 = path_re.replace_all(text, "/k/$1/***");
-    qs_re.replace_all(&step1, "${1}***").into_owned()
+    let step2 = qs_re.replace_all(&step1, "${1}***");
+    auth_re.replace_all(&step2, "${1}***").into_owned()
 }
 
 pub fn summarize_http_error(slot: &str, status: u16, raw_body: &str) -> String {
@@ -212,6 +217,21 @@ pub struct DiskInfo {
     pub total_gb: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct DiagnosticInfo {
+    pub code: String,
+    pub message: String,
+    pub severity: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertLevel {
+    Normal,
+    Warn,
+    Crit,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct WorkerStatus {
@@ -227,6 +247,72 @@ pub struct WorkerStatus {
     pub ram: RamInfo,
     pub disk_working: DiskInfo,
     pub disk_tmp: DiskInfo,
+    #[serde(default)]
+    pub cgroup_ram_pct: f64,
+    #[serde(default)]
+    pub disk_working_pct: f64,
+    #[serde(default)]
+    pub diagnostics: Option<DiagnosticInfo>,
+}
+
+impl WorkerStatus {
+    /// Effective `/kaggle/working` disk usage %, preferring `disk_working_pct`
+    /// and falling back to `used_gb / total_gb * 100` for older workers.
+    pub fn effective_disk_working_pct(&self) -> f64 {
+        if self.disk_working_pct.is_finite() && self.disk_working_pct > 0.0 {
+            self.disk_working_pct.clamp(0.0, 100.0)
+        } else if self.disk_working.total_gb.is_finite() && self.disk_working.total_gb > 0.0 {
+            let pct = (self.disk_working.used_gb / self.disk_working.total_gb) * 100.0;
+            if pct.is_finite() {
+                pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+    }
+
+    /// Effective cgroup RAM usage %, preferring `cgroup_ram_pct`
+    /// and falling back to `ram.used_gb / ram.total_gb * 100` for older workers.
+    pub fn effective_cgroup_ram_pct(&self) -> f64 {
+        if self.cgroup_ram_pct.is_finite() && self.cgroup_ram_pct > 0.0 {
+            self.cgroup_ram_pct.clamp(0.0, 100.0)
+        } else if self.ram.total_gb.is_finite() && self.ram.total_gb > 0.0 {
+            let pct = (self.ram.used_gb / self.ram.total_gb) * 100.0;
+            if pct.is_finite() {
+                pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+    }
+
+    /// Proactive Disk warning: Warn >= 85%, Crit >= 95%.
+    pub fn disk_alert_level(&self) -> AlertLevel {
+        let pct = self.effective_disk_working_pct();
+        if pct >= 95.0 {
+            AlertLevel::Crit
+        } else if pct >= 85.0 {
+            AlertLevel::Warn
+        } else {
+            AlertLevel::Normal
+        }
+    }
+
+    /// Proactive Cgroup RAM brake warning: Warn >= 88%, Crit >= 95%.
+    pub fn ram_alert_level(&self) -> AlertLevel {
+        let pct = self.effective_cgroup_ram_pct();
+        if pct >= 95.0 {
+            AlertLevel::Crit
+        } else if pct >= 88.0 {
+            AlertLevel::Warn
+        } else {
+            AlertLevel::Normal
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -240,6 +326,8 @@ pub struct JobInfo {
     pub log_size_kb: f64,
     pub started_at: f64,
     pub pid: Option<i64>,
+    #[serde(default)]
+    pub diagnostics: Option<DiagnosticInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2906,5 +2994,76 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v12_redact_proxy_url_and_telemetry_thresholds_and_diagnostics() {
+        let raw = "ERR https://kkb-production.jupyter-proxy.kaggle.net/k/55123/SECRET_PATH_TOK/proxy?token=Q1&access_token=Q2&auth=Q3&key=Q4 Authorization: Bearer B555";
+        let scrubbed = redact_proxy_url(raw);
+        for secret in ["SECRET_PATH_TOK", "Q1", "Q2", "Q3", "Q4", "B555"] {
+            assert!(!scrubbed.contains(secret), "secret '{}' leaked in: {}", secret, scrubbed);
+        }
+        assert!(scrubbed.contains("/k/55123/***/proxy"));
+
+        // Deserialize v1.2 WorkerStatus with cgroup_ram_pct, disk_working_pct & diagnostics
+        let payload_json = r#"{
+            "session_id": "s_v12",
+            "ram": {"used_gb": 28.0, "total_gb": 31.4},
+            "disk_working": {"used_gb": 16.8, "free_gb": 2.7, "total_gb": 19.5},
+            "cgroup_ram_pct": 89.2,
+            "disk_working_pct": 86.1,
+            "diagnostics": {
+                "code": "CUDA_VRAM_OOM",
+                "message": "CUDA out of memory while allocating 4.00 GiB",
+                "severity": "critical"
+            }
+        }"#;
+        let st: WorkerStatus = serde_json::from_str(payload_json).unwrap();
+        assert_eq!(st.ram_alert_level(), AlertLevel::Warn);
+        assert_eq!(st.disk_alert_level(), AlertLevel::Warn);
+        let diag = st.diagnostics.as_ref().unwrap();
+        assert_eq!(diag.code, "CUDA_VRAM_OOM");
+        assert_eq!(diag.severity, "critical");
+
+        // Boundary threshold checks: 84.9% Normal, 85.0% Disk Warn, 87.9% RAM Normal, 88.0% RAM Warn, 95.0% Crit
+        let mut s_bound = WorkerStatus {
+            disk_working_pct: 84.9,
+            cgroup_ram_pct: 87.9,
+            ..Default::default()
+        };
+        assert_eq!(s_bound.disk_alert_level(), AlertLevel::Normal);
+        assert_eq!(s_bound.ram_alert_level(), AlertLevel::Normal);
+
+        s_bound.disk_working_pct = 85.0;
+        s_bound.cgroup_ram_pct = 88.0;
+        assert_eq!(s_bound.disk_alert_level(), AlertLevel::Warn);
+        assert_eq!(s_bound.ram_alert_level(), AlertLevel::Warn);
+
+        s_bound.disk_working_pct = 95.0;
+        s_bound.cgroup_ram_pct = 95.0;
+        assert_eq!(s_bound.disk_alert_level(), AlertLevel::Crit);
+        assert_eq!(s_bound.ram_alert_level(), AlertLevel::Crit);
+
+        // NaN / Infinity safely clamped & falls back to used_gb / total_gb without panicking
+        let s_nan = WorkerStatus {
+            disk_working_pct: f64::NAN,
+            cgroup_ram_pct: f64::INFINITY,
+            disk_working: DiskInfo { used_gb: 17.0, free_gb: 2.5, total_gb: 19.5 },
+            ram: RamInfo { used_gb: 10.0, total_gb: 30.0 },
+            ..Default::default()
+        };
+        assert!((s_nan.effective_disk_working_pct() - 87.18).abs() < 0.1);
+        assert_eq!(s_nan.disk_alert_level(), AlertLevel::Warn);
+        assert!((s_nan.effective_cgroup_ram_pct() - 33.33).abs() < 0.1);
+        assert_eq!(s_nan.ram_alert_level(), AlertLevel::Normal);
+
+        // Legacy JobInfo without diagnostics & v1.2 JobInfo with diagnostics both deserialize cleanly
+        let legacy_job: JobInfo = serde_json::from_str(r#"{"job_id":"j1","status":"running"}"#).unwrap();
+        assert!(legacy_job.diagnostics.is_none());
+        let oom_job: JobInfo = serde_json::from_str(
+            r#"{"job_id":"j2","status":"failed","diagnostics":{"code":"HOST_RAM_OOM","message":"Killed (137)","severity":"critical"}}"#,
+        )
+        .unwrap();
+        assert_eq!(oom_job.diagnostics.unwrap().code, "HOST_RAM_OOM");
     }
 }

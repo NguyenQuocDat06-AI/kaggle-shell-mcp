@@ -371,13 +371,19 @@ impl App {
     }
 
     pub fn copy_shell_latest(&mut self) {
-        let txt = if let Some(ref run) = self.running_exec {
+        let active_live = match self.shell_view_mode {
+            ShellViewMode::Unified => self.running_exec.as_ref().or(self.agent_live_exec.as_ref()),
+            ShellViewMode::Human => self.running_exec.as_ref(),
+            ShellViewMode::AgentLive => self.agent_live_exec.as_ref(),
+        };
+        let visible = self.visible_shell_activities();
+        let txt = if let Some(run) = active_live {
             if run.live_output.trim().is_empty() {
                 format!("$ {}", run.command)
             } else {
                 run.live_output.clone()
             }
-        } else if let Some(ev) = self.activities.back() {
+        } else if let Some(ev) = visible.last() {
             if ev.detail.trim().is_empty() {
                 ev.summary.clone()
             } else {
@@ -394,16 +400,26 @@ impl App {
 
     pub fn copy_shell_all(&mut self) {
         let mut parts = Vec::new();
-        for ev in &self.activities {
+        for ev in self.visible_shell_activities() {
             parts.push(format!("[{}] {}", ev.caller, ev.summary));
             if !ev.detail.trim().is_empty() {
                 parts.push(ev.detail.clone());
             }
         }
-        if let Some(ref run) = self.running_exec {
-            parts.push(format!("[running] $ {}", run.command));
-            if !run.live_output.trim().is_empty() {
-                parts.push(run.live_output.clone());
+        if matches!(self.shell_view_mode, ShellViewMode::Unified | ShellViewMode::Human) {
+            if let Some(ref run) = self.running_exec {
+                parts.push(format!("[running] $ {}", run.command));
+                if !run.live_output.trim().is_empty() {
+                    parts.push(run.live_output.clone());
+                }
+            }
+        }
+        if matches!(self.shell_view_mode, ShellViewMode::Unified | ShellViewMode::AgentLive) {
+            if let Some(ref run) = self.agent_live_exec {
+                parts.push(format!("[agent live] $ {}", run.command));
+                if !run.live_output.trim().is_empty() {
+                    parts.push(run.live_output.clone());
+                }
             }
         }
         let txt = parts.join("\n");

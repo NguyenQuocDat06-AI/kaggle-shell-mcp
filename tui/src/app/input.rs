@@ -153,6 +153,24 @@ impl App {
                 self.open_workers_modal(1);
                 return;
             }
+            (m, KeyCode::Char('1')) if m.contains(KeyModifiers::ALT) && !is_repeat => {
+                self.shell_view_mode = ShellViewMode::Unified;
+                self.activity_scroll = 0;
+                self.notify("Shell View: Unified (Human + Agent)", false);
+                return;
+            }
+            (m, KeyCode::Char('2')) if m.contains(KeyModifiers::ALT) && !is_repeat => {
+                self.shell_view_mode = ShellViewMode::Human;
+                self.activity_scroll = 0;
+                self.notify("Shell View: Human Only", false);
+                return;
+            }
+            (m, KeyCode::Char('3')) if m.contains(KeyModifiers::ALT) && !is_repeat => {
+                self.shell_view_mode = ShellViewMode::AgentLive;
+                self.activity_scroll = 0;
+                self.notify("Shell View: Agent Live (MCP)", false);
+                return;
+            }
             (m, KeyCode::Char('k') | KeyCode::Char('p')) if m.contains(KeyModifiers::CONTROL) && !is_repeat => {
                 self.modal = Some(Modal::CommandPalette(PaletteModalState {
                     query: TextField::new(""),
@@ -956,20 +974,40 @@ impl App {
                 self.modal = Some(Modal::ActionMenu(idx));
             }
             Modal::Workers(mut m) => {
-                if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-                    m.tab = if m.tab == 0 { 1 } else { 0 };
+                if key.code == KeyCode::Tab {
+                    m.tab = (m.tab + 1) % 3;
+                    self.modal = Some(Modal::Workers(m));
+                    return;
+                }
+                if key.code == KeyCode::BackTab {
+                    m.tab = (m.tab + 2) % 3;
                     self.modal = Some(Modal::Workers(m));
                     return;
                 }
                 if key.modifiers.contains(KeyModifiers::ALT) {
                     match key.code {
-                        KeyCode::Left | KeyCode::Char('1') => {
+                        KeyCode::Left => {
+                            m.tab = (m.tab + 2) % 3;
+                            self.modal = Some(Modal::Workers(m));
+                            return;
+                        }
+                        KeyCode::Right => {
+                            m.tab = (m.tab + 1) % 3;
+                            self.modal = Some(Modal::Workers(m));
+                            return;
+                        }
+                        KeyCode::Char('1') => {
                             m.tab = 0;
                             self.modal = Some(Modal::Workers(m));
                             return;
                         }
-                        KeyCode::Right | KeyCode::Char('2') => {
+                        KeyCode::Char('2') => {
                             m.tab = 1;
+                            self.modal = Some(Modal::Workers(m));
+                            return;
+                        }
+                        KeyCode::Char('3') => {
+                            m.tab = 2;
                             self.modal = Some(Modal::Workers(m));
                             return;
                         }
@@ -980,6 +1018,11 @@ impl App {
                     match key.code {
                         KeyCode::Right | KeyCode::Char('2') => {
                             m.tab = 1;
+                            self.modal = Some(Modal::Workers(m));
+                            return;
+                        }
+                        KeyCode::Char('3') => {
+                            m.tab = 2;
                             self.modal = Some(Modal::Workers(m));
                             return;
                         }
@@ -1011,30 +1054,35 @@ impl App {
                         }
                         _ => {}
                     }
-                } else {
+                } else if m.tab == 1 {
                     match key.code {
-                        KeyCode::Down => m.field_idx = (m.field_idx + 1) % 8,
-                        KeyCode::Up => m.field_idx = (m.field_idx + 7) % 8,
-                        KeyCode::Left if matches!(m.field_idx, 0 | 2) => {
+                        KeyCode::Down => m.field_idx = (m.field_idx + 1) % 10,
+                        KeyCode::Up => m.field_idx = (m.field_idx + 9) % 10,
+                        KeyCode::Left if matches!(m.field_idx, 0 | 2 | 3) => {
                             if m.field_idx == 0 && !m.profiles.is_empty() {
                                 m.profile_idx = if m.profile_idx == 0 { m.profiles.len() } else { m.profile_idx - 1 };
                                 apply_boot_profile(&mut m);
                             } else if m.field_idx == 2 {
                                 m.acc_idx = (m.acc_idx + ACCELERATORS.len() - 1) % ACCELERATORS.len();
+                            } else if m.field_idx == 3 {
+                                m.transport_idx = (m.transport_idx + TRANSPORTS.len() - 1) % TRANSPORTS.len();
                             }
                         }
-                        KeyCode::Right if matches!(m.field_idx, 0 | 2) => {
+                        KeyCode::Right if matches!(m.field_idx, 0 | 2 | 3) => {
                             if m.field_idx == 0 && !m.profiles.is_empty() {
                                 m.profile_idx = (m.profile_idx + 1) % (m.profiles.len() + 1);
                                 apply_boot_profile(&mut m);
                             } else if m.field_idx == 2 {
                                 m.acc_idx = (m.acc_idx + 1) % ACCELERATORS.len();
+                            } else if m.field_idx == 3 {
+                                m.transport_idx = (m.transport_idx + 1) % TRANSPORTS.len();
                             }
                         }
                         KeyCode::Char(' ') if m.field_idx == 2 => m.chain_prev = !m.chain_prev,
                         KeyCode::Char('s' | 'S') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             let pname = m.profile_name.value.trim().to_string();
                             if !pname.is_empty() {
+                                let (q_sec, q_tries) = parse_queue_retry(&m.queue_retry.value);
                                 let prof = BootProfile {
                                     name: pname,
                                     accelerator: ACCELERATORS[m.acc_idx].0.into(),
@@ -1044,6 +1092,9 @@ impl App {
                                     competition: m.competition.value.trim().into(),
                                     idle_timeout_min: m.idle_min.value.trim().parse().unwrap_or(0),
                                     chain_previous_output: m.chain_prev,
+                                    transport: TRANSPORTS[m.transport_idx].0.into(),
+                                    queue_timeout_sec: q_sec,
+                                    queue_retries: q_tries,
                                 };
                                 if let Ok(list) = save_profile(&self.state_dir, prof) {
                                     m.profiles = list;
@@ -1068,6 +1119,8 @@ impl App {
                         }
                         KeyCode::Enter if !is_repeat => {
                             let acc = ACCELERATORS[m.acc_idx].0.to_string();
+                            let transport = TRANSPORTS[m.transport_idx].0.to_string();
+                            let (q_sec, q_tries) = parse_queue_retry(&m.queue_retry.value);
                             let slots = if m.slots.value.trim().is_empty() { "1".into() } else { m.slots.value.trim().to_string() };
                             self.spawn_boot(
                                 acc,
@@ -1077,20 +1130,26 @@ impl App {
                                 m.competition.value.trim().into(),
                                 m.idle_min.value.trim().parse().unwrap_or(0),
                                 m.chain_prev,
+                                transport,
+                                q_sec,
+                                q_tries,
                             );
                             return;
                         }
                         _ => {
-                            let skip_non_digit = m.field_idx == 7
+                            let skip_non_digit = m.field_idx == 8
                                 && matches!(key.code, KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_ascii_digit());
-                            if !skip_non_digit {
+                            let skip_queue_char = m.field_idx == 9
+                                && matches!(key.code, KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_ascii_digit() && !matches!(c, '/' | ',' | ':' | ' '));
+                            if !skip_non_digit && !skip_queue_char {
                                 let tf = match m.field_idx {
                                     1 => Some(&mut m.profile_name),
-                                    3 => Some(&mut m.slots),
-                                    4 => Some(&mut m.datasets),
-                                    5 => Some(&mut m.models),
-                                    6 => Some(&mut m.competition),
-                                    7 => Some(&mut m.idle_min),
+                                    4 => Some(&mut m.slots),
+                                    5 => Some(&mut m.datasets),
+                                    6 => Some(&mut m.models),
+                                    7 => Some(&mut m.competition),
+                                    8 => Some(&mut m.idle_min),
+                                    9 => Some(&mut m.queue_retry),
                                     _ => None,
                                 };
                                 if let Some(tf) = tf {
@@ -1101,6 +1160,53 @@ impl App {
                                         }
                                         _ => {}
                                     }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Tab 2: Quick Attach (Kaggle Jupyter Proxy URL + target slot + force)
+                    match key.code {
+                        KeyCode::Down => m.attach_field_idx = (m.attach_field_idx + 1) % 3,
+                        KeyCode::Up => m.attach_field_idx = (m.attach_field_idx + 2) % 3,
+                        KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                            if m.attach_field_idx == 2 =>
+                        {
+                            m.attach_force = !m.attach_force;
+                        }
+                        KeyCode::Enter if !is_repeat => {
+                            let link = m.attach_url.value.trim().to_string();
+                            if link.is_empty() {
+                                self.notify("Paste a Kaggle Jupyter Proxy URL first.", true);
+                                self.modal = Some(Modal::Workers(m));
+                                return;
+                            }
+                            if !link.to_ascii_lowercase().starts_with("https://") {
+                                self.notify("Attach URL must start with https://", true);
+                                self.modal = Some(Modal::Workers(m));
+                                return;
+                            }
+                            let slot = if m.attach_slot.value.trim().is_empty() {
+                                self.current_slot.clone()
+                            } else {
+                                m.attach_slot.value.trim().to_string()
+                            };
+                            self.spawn_attach(link, slot, m.attach_force);
+                            return;
+                        }
+                        _ => {
+                            let tf = match m.attach_field_idx {
+                                0 => Some(&mut m.attach_url),
+                                1 => Some(&mut m.attach_slot),
+                                _ => None,
+                            };
+                            if let Some(tf) = tf {
+                                let yank = self.yank_buffer.clone();
+                                match apply_text_field_key(tf, key, &yank) {
+                                    TextFieldKeyOutcome::Copied(t) | TextFieldKeyOutcome::Cut(t) => {
+                                        self.notify_copied_text(&t);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -1921,11 +2027,22 @@ impl App {
                 Modal::Workers(ref mut m) if m.tab == 1 => {
                     let tf = match m.field_idx {
                         1 => Some(&mut m.profile_name),
-                        3 => Some(&mut m.slots),
-                        4 => Some(&mut m.datasets),
-                        5 => Some(&mut m.models),
-                        6 => Some(&mut m.competition),
-                        7 => Some(&mut m.idle_min),
+                        4 => Some(&mut m.slots),
+                        5 => Some(&mut m.datasets),
+                        6 => Some(&mut m.models),
+                        7 => Some(&mut m.competition),
+                        8 => Some(&mut m.idle_min),
+                        9 => Some(&mut m.queue_retry),
+                        _ => None,
+                    };
+                    if let Some(tf) = tf {
+                        tf.insert_str(&one_line);
+                    }
+                }
+                Modal::Workers(ref mut m) if m.tab == 2 => {
+                    let tf = match m.attach_field_idx {
+                        0 => Some(&mut m.attach_url),
+                        1 => Some(&mut m.attach_slot),
                         _ => None,
                     };
                     if let Some(tf) = tf {
@@ -2013,11 +2130,21 @@ fn apply_boot_profile(m: &mut WorkersModalState) {
         .iter()
         .position(|(code, _)| *code == p.accelerator)
         .unwrap_or(0);
+    m.transport_idx = TRANSPORTS
+        .iter()
+        .position(|(code, _)| code.eq_ignore_ascii_case(&p.transport))
+        .unwrap_or(0);
     m.slots.set(p.slots);
     m.datasets.set(p.datasets.join(", "));
     m.models.set(p.models.join(", "));
     m.competition.set(p.competition);
     m.idle_min.set(p.idle_timeout_min.to_string());
+    if p.queue_timeout_sec > 0 && p.queue_retries > 0 {
+        m.queue_retry
+            .set(format!("{}/{}", p.queue_timeout_sec, p.queue_retries.min(3)));
+    } else {
+        m.queue_retry.set("");
+    }
     m.chain_prev = p.chain_previous_output;
     m.profile_name.set(p.name);
 }
