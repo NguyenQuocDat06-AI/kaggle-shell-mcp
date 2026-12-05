@@ -1025,3 +1025,142 @@ def test_doctor_catches_systemexit_in_quota_competition_and_orphans(
     assert by_id["orphan_kernels"]["status"] == "warn"
 
 
+# ---------------------------------------------------------------------------
+# 4. `kgsh setup --with-skill` AI Agent guide generation tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("client", "expected_rel"),
+    [
+        ("claude", Path("CLAUDE.md")),
+        ("cursor", Path(".cursor") / "rules" / "kgsh.mdc"),
+        ("windsurf", Path(".windsurfrules")),
+        ("codex", Path("AGENTS.md")),
+        ("antigravity", Path(".gemini") / "kgsh_guide.md"),
+    ],
+)
+def test_setup_mcp_with_skill_creates_idempotent_guide_for_all_clients(
+    tmp_path: Path,
+    client: str,
+    expected_rel: Path,
+) -> None:
+    cfg_path = tmp_path / "cfg" / ("config.toml" if client == "codex" else "mcp.json")
+    proj_dir = tmp_path / "project"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    secret = "KGAT_skill_guide_must_never_leak_999"
+
+    res1 = onboarding.run_setup_mcp(
+        client,
+        config_path=cfg_path,
+        username="alice",
+        key=secret,
+        with_skill=True,
+        project_dir=proj_dir,
+    )
+    assert res1["ok"] is True
+    skill_info = res1["skill_file"]
+    skill_path = proj_dir / expected_rel
+    assert Path(skill_info["path"]) == skill_path.resolve()
+    assert skill_info["action"] == "create"
+    assert skill_info["written"] is True
+    assert skill_path.is_file()
+
+    content1 = skill_path.read_text(encoding="utf-8")
+    assert "<!-- kgsh-agent-guide:start -->" in content1
+    assert "<!-- kgsh-agent-guide:end -->" in content1
+    assert "kaggle_quota" in content1
+    assert "fs_inspect" in content1
+    assert "patch_text" in content1
+    assert "SecretsVault" in content1
+    assert "kaggle_down" in content1
+    if client == "cursor":
+        assert content1.startswith("---\n")
+        assert "alwaysApply: true" in content1
+
+    # Secret must NEVER leak into skill file or result payload
+    assert secret not in content1
+    assert secret not in json.dumps(res1)
+
+    # Re-running must be strictly idempotent (no duplicate sections)
+    res2 = onboarding.run_setup_mcp(
+        client,
+        config_path=cfg_path,
+        username="alice",
+        key=secret,
+        with_skill=True,
+        project_dir=proj_dir,
+    )
+    assert res2["skill_file"]["action"] == "unchanged"
+    assert res2["skill_file"]["written"] is False
+    content2 = skill_path.read_text(encoding="utf-8")
+    assert content2 == content1
+    assert content2.count("<!-- kgsh-agent-guide:start -->") == 1
+
+
+def test_setup_mcp_with_skill_appends_updates_preserves_user_text_and_honors_dry_run(
+    tmp_path: Path,
+) -> None:
+    proj_dir = tmp_path / "repo"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = tmp_path / "claude.json"
+
+    # Dry-run must NOT create skill file or parent directories
+    res_dry = onboarding.run_setup_mcp(
+        "cursor",
+        dry_run=True,
+        config_path=tmp_path / "cursor.json",
+        key="KGAT_dry_skill_secret_123",
+        with_skill=True,
+        project_dir=proj_dir,
+    )
+    assert res_dry["ok"] is True
+    assert res_dry["skill_file"]["dry_run"] is True
+    assert res_dry["skill_file"]["written"] is False
+    assert res_dry["skill_file"]["action"] == "create"
+    assert not (proj_dir / ".cursor").exists()
+    assert "KGAT_dry_skill_secret_123" not in json.dumps(res_dry)
+
+    # Default with_skill=False must NOT create CLAUDE.md
+    res_no_skill = onboarding.run_setup_mcp("claude", config_path=cfg_path, project_dir=proj_dir)
+    assert "skill_file" not in res_no_skill
+    assert not (proj_dir / "CLAUDE.md").exists()
+
+    # Pre-existing CLAUDE.md without markers -> appends cleanly preserving user text
+    claude_md = proj_dir / "CLAUDE.md"
+    claude_md.write_text("# My Repo Rules\nAlways run pytest.\n", encoding="utf-8")
+    res_append = onboarding.run_setup_mcp(
+        "claude",
+        config_path=cfg_path,
+        with_skill=True,
+        project_dir=proj_dir,
+    )
+    assert res_append["skill_file"]["action"] == "append"
+    assert res_append["skill_file"]["written"] is True
+    appended = claude_md.read_text(encoding="utf-8")
+    assert appended.startswith("# My Repo Rules\nAlways run pytest.\n\n<!-- kgsh-agent-guide:start -->")
+
+    # Simulate stale block with user content BOTH before and after markers -> updates only bounded section
+    claude_md.write_text(
+        "# Header Above\n\n"
+        "<!-- kgsh-agent-guide:start -->\nOLD OUTDATED GUIDE\n<!-- kgsh-agent-guide:end -->\n"
+        "\n# Footer Below\n",
+        encoding="utf-8",
+    )
+    res_update = onboarding.run_setup_mcp(
+        "claude",
+        config_path=cfg_path,
+        with_skill=True,
+        project_dir=proj_dir,
+    )
+    assert res_update["skill_file"]["action"] == "update"
+    assert res_update["skill_file"]["written"] is True
+    updated = claude_md.read_text(encoding="utf-8")
+    assert "# Header Above" in updated
+    assert "# Footer Below" in updated
+    assert "OLD OUTDATED GUIDE" not in updated
+    assert "kaggle_quota" in updated
+    assert updated.count("<!-- kgsh-agent-guide:start -->") == 1
+
+
+

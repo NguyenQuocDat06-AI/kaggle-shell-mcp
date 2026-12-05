@@ -1544,6 +1544,125 @@ def _merge_json_mcp_config(
     return merged_text, entry, preserved_servers, preview_text
 
 
+_SKILL_GUIDE_START = "<!-- kgsh-agent-guide:start -->"
+_SKILL_GUIDE_END = "<!-- kgsh-agent-guide:end -->"
+
+_SKILL_FILE_RELPATHS: dict[str, Path] = {
+    "claude": Path("CLAUDE.md"),
+    "cursor": Path(".cursor") / "rules" / "kgsh.mdc",
+    "windsurf": Path(".windsurfrules"),
+    "codex": Path("AGENTS.md"),
+    "antigravity": Path(".gemini") / "kgsh_guide.md",
+}
+
+_CURSOR_MDC_FRONTMATTER = (
+    "---\n"
+    "description: Best practices for running Kaggle GPU workloads with kgsh MCP tools\n"
+    "alwaysApply: true\n"
+    "---\n\n"
+)
+
+
+def default_skill_file_path(client: str, project_dir: Path | None = None) -> Path:
+    """Return the target AI Agent skill/rules file path for a supported MCP client."""
+    norm = _CLIENT_ALIASES.get((client or "").strip().lower())
+    if norm is None:
+        raise ValueError(
+            f"Unsupported MCP client {client!r}. Supported clients: {', '.join(SUPPORTED_MCP_CLIENTS)}."
+        )
+    base_dir = Path(project_dir).expanduser().resolve() if project_dir is not None else Path.cwd().resolve()
+    rel = _SKILL_FILE_RELPATHS[norm]
+    resolved = (base_dir / rel).resolve()
+    if not resolved.is_relative_to(base_dir):
+        raise ValueError(f"Refused unsafe skill file path outside project directory: {resolved}")
+    return resolved
+
+
+def _render_kgsh_skill_block() -> str:
+    """Render the marker-bounded `kgsh` AI Agent best-practices guide (strictly secret-free)."""
+    body = """## Kaggle GPU & MCP Workflow (`kgsh`)
+
+Follow these rules whenever using the `kgsh` MCP server on Kaggle GPUs/TPUs:
+
+1. **Check quota & active sessions first**:
+   - Read local resources `kgsh://sessions`, `kgsh://quota`, and `kgsh://project` (zero GPU cost, zero network).
+   - Call `kaggle_quota()` before provisioning GPUs to verify remaining weekly GPU/TPU hours.
+   - Reuse an already-running slot instead of booting duplicate VMs (`slot="1"`, `slot="2"`).
+2. **Choose the right boot / attach mode**:
+   - Use `kaggle_up(transport="direct")` for fast interactive startup, `transport="cloudflare"` (or `"auto"`) for long 12h runs, or `kaggle_attach` for an already-open Kaggle Interactive Notebook.
+   - If a competition disables internet, use `kaggle_wheelhouse` + `kaggle_batch_run` + `kaggle_batch_logs`.
+3. **Inspect & edit remote files surgically**:
+   - Prefer `fs_inspect` (`action="list" | "read" | "inspect" | "find" | "du"`) over dumping large files through shell commands.
+   - Use `fs_sync(direction="patch_text", remote_path=..., old_text=..., new_text=..., expected_sha256=...)` with the SHA-256 returned by `fs_inspect(action="read")` for atomic, conflict-safe edits.
+   - Use `fs_sync(direction="publish_dataset", ...)` to publish large checkpoints directly from the Kaggle VM without downloading locally.
+4. **Keep secrets in RAM-only `SecretsVault` (never on disk)**:
+   - Never hardcode or write `KAGGLE_KEY`, `KAGGLE_API_TOKEN`, `KGAT_*`, `HF_TOKEN`, `WANDB_API_KEY`, or `TS_AUTHKEY` into scripts, `.env` uploads, or `kgsh.toml`.
+   - Ask the user to inject tokens via `kgsh secret set --from-env <VAR>` so secrets live strictly in worker RAM.
+5. **Run long training detached & guard submissions**:
+   - Launch training with `job_spawn` (pin `gpu_ids="0"` / `"1"` on Dual-T4 for parallel jobs) and monitor via `job_logs` and `kaggle_status`.
+   - Before submitting predictions, inspect the CSV with `fs_inspect(action="inspect")` and submit through `kaggle_submit` (its Submission Gatekeeper rejects empty/NaN/Inf CSVs and protects your last daily submission unless `allow_last_submission=True`).
+6. **Shut down when done**:
+   - Pull outputs (`fs_sync(direction="pull", ...)`) or publish datasets, then call `kaggle_down(slot=...)` immediately so weekly GPU quota is never wasted."""
+    return f"{_SKILL_GUIDE_START}\n{body}\n{_SKILL_GUIDE_END}\n"
+
+
+def _upsert_skill_guide(
+    norm_client: str,
+    *,
+    project_dir: Path | None,
+    dry_run: bool,
+    extra_secret: str = "",
+) -> dict[str, Any]:
+    """Create or idempotently update the client's `kgsh` AI Agent guide without clobbering user content."""
+    skill_path = default_skill_file_path(norm_client, project_dir=project_dir)
+    rel_path = _SKILL_FILE_RELPATHS[norm_client].as_posix()
+    block = _render_kgsh_skill_block()
+
+    existed = skill_path.is_file()
+    existing_text = skill_path.read_text(encoding="utf-8") if existed else ""
+
+    if not existed:
+        prefix = _CURSOR_MDC_FRONTMATTER if norm_client == "cursor" else ""
+        rendered = f"{prefix}{block}"
+        action = "create"
+    else:
+        start_idx = existing_text.find(_SKILL_GUIDE_START)
+        end_idx = existing_text.find(_SKILL_GUIDE_END, start_idx + len(_SKILL_GUIDE_START)) if start_idx != -1 else -1
+        if start_idx != -1 and end_idx != -1:
+            end_after = end_idx + len(_SKILL_GUIDE_END)
+            if end_after < len(existing_text) and existing_text[end_after] == "\n":
+                end_after += 1
+            rendered = existing_text[:start_idx] + block + existing_text[end_after:]
+            action = "unchanged" if rendered == existing_text else "update"
+        else:
+            if not existing_text.strip():
+                sep = ""
+            elif existing_text.endswith("\n\n"):
+                sep = ""
+            elif existing_text.endswith("\n"):
+                sep = "\n"
+            else:
+                sep = "\n\n"
+            rendered = f"{existing_text}{sep}{block}"
+            action = "append"
+
+    preview = _scrub_secrets(rendered, *([extra_secret] if extra_secret else []))
+    written = False
+    if not dry_run and action != "unchanged":
+        mode = 0o644 if _is_posix() else None
+        _write_file_atomic(skill_path, rendered.encode("utf-8"), mode=mode)
+        written = True
+
+    return {
+        "path": str(skill_path),
+        "relative_path": rel_path,
+        "action": action,
+        "written": written,
+        "dry_run": bool(dry_run),
+        "preview": preview,
+    }
+
+
 def run_setup_mcp(
     client: str,
     *,
@@ -1551,6 +1670,8 @@ def run_setup_mcp(
     config_path: Path | None = None,
     username: str = "",
     key: str = "",
+    with_skill: bool = False,
+    project_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Safely generate or merge the `kgsh` MCP server config for supported AI clients.
 
@@ -1559,6 +1680,7 @@ def run_setup_mcp(
     - Creates an atomic `0600` `.bak` backup before overwriting an existing file.
     - Enforces `0600` POSIX permissions on newly created or secret-bearing configs without
       altering parent directory permissions.
+    - When `with_skill=True`, generates or idempotently updates the client's `kgsh` AI Agent guide.
     - Never writes secrets to stdout/stderr or returns unredacted tokens in the result dict.
     """
     norm_client = _CLIENT_ALIASES.get((client or "").strip().lower())
@@ -1593,7 +1715,7 @@ def run_setup_mcp(
     redacted_entry = _redact_mapping_secrets(entry, extra_secrets=(key,) if key else ())
 
     if dry_run:
-        return {
+        res_dry: dict[str, Any] = {
             "ok": True,
             "client": norm_client,
             "config_path": str(dest),
@@ -1605,6 +1727,14 @@ def run_setup_mcp(
             "entry": redacted_entry,
             "preview": preview_text,
         }
+        if with_skill:
+            res_dry["skill_file"] = _upsert_skill_guide(
+                norm_client,
+                project_dir=project_dir,
+                dry_run=True,
+                extra_secret=key,
+            )
+        return res_dry
 
     backup_path: Path | None = None
     existing_mode: int | None = None
@@ -1625,7 +1755,7 @@ def run_setup_mcp(
 
     _write_file_atomic(dest, merged_text.encode("utf-8"), mode=target_mode)
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "client": norm_client,
         "config_path": str(dest),
@@ -1637,3 +1767,11 @@ def run_setup_mcp(
         "entry": redacted_entry,
         "preview": preview_text,
     }
+    if with_skill:
+        result["skill_file"] = _upsert_skill_guide(
+            norm_client,
+            project_dir=project_dir,
+            dry_run=False,
+            extra_secret=key,
+        )
+    return result
