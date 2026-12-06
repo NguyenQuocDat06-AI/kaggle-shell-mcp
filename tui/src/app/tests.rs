@@ -1163,36 +1163,64 @@ use tokio::sync::mpsc;
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Self-contained stdlib-only Python stub bridge (ZERO pip deps!)
+        // Self-contained stdlib-only Python stub bridge (ZERO pip deps!).
+        // Supports BOTH `--daemon` NDJSON-RPC mode AND one-shot `<action>` fallback
+        // (matching `kaggle_mcp.bridge`), because `PythonBridge::call` transparently
+        // falls back to `call_oneshot` whenever a concurrent call waits > DAEMON_LOCK_WAIT_MS
+        // (500ms) on a busy or cold-starting daemon (common on Windows CI runners).
         let stub = dir.join("v12_stub_bridge.py");
-        let log_path = dir.join("bridge_calls.jsonl");
+        let calls_dir = dir.join("calls");
+        std::fs::create_dir_all(&calls_dir).unwrap();
         std::fs::write(
             &stub,
             format!(
-                r#"import json, sys
-log_p = {log_p:?}
+                r#"import json, os, sys
+calls_dir = {calls_dir:?}
+seq = 0
+
 def record(act, payload):
-    with open(log_p, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({{"action": act, "payload": payload}}) + "\n")
-if len(sys.argv) > 1 and sys.argv[1] == "--daemon":
-    for raw in sys.stdin.buffer:
+    global seq
+    seq += 1
+    tmp = os.path.join(calls_dir, f".{{os.getpid()}}_{{seq}}.tmp")
+    dst = os.path.join(calls_dir, f"{{os.getpid()}}_{{seq}}_{{act}}.json")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"action": act, "payload": payload}}))
+    os.replace(tmp, dst)
+
+def handle(act, payload, req_id=None):
+    record(act, payload)
+    if act == "attach":
+        data = {{"slot": payload.get("slot", "1"), "attached": True, "accelerator": "NvidiaL4"}}
+    elif act == "boot":
+        data = {{"slot": "1", "ok": True}}
+    else:
+        data = {{}}
+    resp = {{"ok": True, "data": data}}
+    if req_id is not None:
+        resp["id"] = req_id
+    return resp
+
+act_arg = sys.argv[1] if len(sys.argv) > 1 else ""
+if act_arg == "--daemon":
+    while True:
+        raw = sys.stdin.buffer.readline()
+        if not raw:
+            break
         if not raw.strip():
             continue
         req = json.loads(raw.decode("utf-8"))
-        act = req.get("action")
-        payload = req.get("payload") or {{}}
-        record(act, payload)
-        if act == "attach":
-            resp = {{"id": req.get("id"), "ok": True, "data": {{"slot": payload.get("slot", "1"), "attached": True, "accelerator": "NvidiaL4"}}}}
-        elif act == "boot":
-            resp = {{"id": req.get("id"), "ok": True, "data": {{"slot": "1", "ok": True}}}}
-        else:
-            resp = {{"id": req.get("id"), "ok": True, "data": {{}}}}
+        resp = handle(req.get("action"), req.get("payload") or {{}}, req.get("id"))
         sys.stdout.buffer.write((json.dumps(resp) + "\n").encode("ascii"))
         sys.stdout.buffer.flush()
-    sys.exit(0)
+    os._exit(0)
+
+raw_in = sys.stdin.buffer.read().decode("utf-8").strip()
+payload = json.loads(raw_in) if raw_in else {{}}
+resp = handle(act_arg, payload)
+sys.stdout.buffer.write((json.dumps(resp) + "\n").encode("ascii"))
+sys.stdout.buffer.flush()
 "#,
-                log_p = log_path.to_string_lossy().to_string()
+                calls_dir = calls_dir.to_string_lossy().to_string()
             ),
         )
         .unwrap();
@@ -1286,34 +1314,80 @@ if len(sys.argv) > 1 and sys.argv[1] == "--daemon":
             assert!(!toast.text.contains(secret_qs));
         }
 
-        // Wait for both stub bridge calls (boot + attach) to finish
+        // Wait for both stub bridge calls (boot + attach) to finish.
+        // Use a generous 15s deadline for slower CI runners while exiting immediately once both complete.
         let mut saw_boot = false;
         let mut saw_attach = false;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && !(saw_boot && saw_attach) {
+        let mut saw_boot_err = false;
+        let mut saw_attach_err = false;
+        let mut seen_msgs: Vec<String> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline
+            && !((saw_boot || saw_boot_err) && (saw_attach || saw_attach_err))
+        {
             if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-                if matches!(msg, AppMsg::BootDone(_)) {
-                    saw_boot = true;
-                } else if matches!(msg, AppMsg::AttachDone { .. }) {
-                    saw_attach = true;
+                match &msg {
+                    AppMsg::BootDone(s) => {
+                        saw_boot = true;
+                        seen_msgs.push(format!("BootDone({s})"));
+                    }
+                    AppMsg::AttachDone { slot, msg: m } => {
+                        saw_attach = true;
+                        seen_msgs.push(format!("AttachDone(slot={slot}, msg={m})"));
+                    }
+                    AppMsg::Toast { text, is_err } => {
+                        if *is_err {
+                            if text.starts_with("Boot failed:") {
+                                saw_boot_err = true;
+                            } else if text.starts_with("Attach failed:") {
+                                saw_attach_err = true;
+                            }
+                        }
+                        seen_msgs.push(format!("Toast(is_err={is_err}, text={text:?})"));
+                    }
+                    AppMsg::TaskFinished(id) => {
+                        seen_msgs.push(format!("TaskFinished({id})"));
+                    }
+                    _ => {
+                        seen_msgs.push("OtherAppMsg".to_string());
+                    }
                 }
                 app.handle_msg(msg);
             }
         }
-        assert!(saw_boot, "expected BootDone from stub bridge");
-        assert!(saw_attach, "expected AttachDone from stub bridge");
+        assert!(
+            saw_boot,
+            "expected BootDone from stub bridge (python={:?}, saw_attach={}, seen_msgs={:?})",
+            bridge.python_exe, saw_attach, seen_msgs
+        );
+        assert!(
+            saw_attach,
+            "expected AttachDone from stub bridge (python={:?}, saw_boot={}, seen_msgs={:?})",
+            bridge.python_exe, saw_boot, seen_msgs
+        );
 
-        let logged = std::fs::read_to_string(&log_path).unwrap();
-        let calls: Vec<serde_json::Value> = logged
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
-        let boot_call = calls.iter().find(|c| c["action"] == "boot").expect("boot recorded");
+        let mut calls: Vec<serde_json::Value> = Vec::new();
+        for ent in std::fs::read_dir(&calls_dir).unwrap() {
+            let path = ent.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                let raw = std::fs::read_to_string(&path).unwrap();
+                if let Ok(v) = serde_json::from_str(&raw) {
+                    calls.push(v);
+                }
+            }
+        }
+        let boot_call = calls
+            .iter()
+            .find(|c| c["action"] == "boot")
+            .unwrap_or_else(|| panic!("boot recorded; calls={calls:?}"));
         assert_eq!(boot_call["payload"]["transport"], "direct");
         assert_eq!(boot_call["payload"]["queue_timeout_sec"], 180);
         assert_eq!(boot_call["payload"]["queue_retries"], 3);
 
-        let attach_call = calls.iter().find(|c| c["action"] == "attach").expect("attach recorded");
+        let attach_call = calls
+            .iter()
+            .find(|c| c["action"] == "attach")
+            .unwrap_or_else(|| panic!("attach recorded; calls={calls:?}"));
         assert_eq!(attach_call["payload"]["link"], raw_url);
         assert_eq!(attach_call["payload"]["slot"], "2");
         assert_eq!(attach_call["payload"]["force"], true);
