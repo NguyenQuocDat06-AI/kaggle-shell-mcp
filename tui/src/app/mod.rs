@@ -31,6 +31,17 @@ pub use types::*;
 
 use regex::Regex;
 
+fn started_instant_from_elapsed(elapsed_sec: f64) -> Instant {
+    let now = Instant::now();
+    if !elapsed_sec.is_finite() {
+        return now;
+    }
+    Duration::try_from_secs_f64(elapsed_sec.max(0.0))
+        .ok()
+        .and_then(|d| now.checked_sub(d))
+        .unwrap_or(now)
+}
+
 pub struct App {
     pub state_dir: PathBuf,
     pub http: WorkerHttpClient,
@@ -653,9 +664,7 @@ impl App {
                         .as_ref()
                         .filter(|r| r.command == apl.command)
                         .map(|r| r.started_at)
-                        .unwrap_or_else(|| {
-                            Instant::now() - Duration::from_secs_f64(apl.elapsed_sec.max(0.0))
-                        });
+                        .unwrap_or_else(|| started_instant_from_elapsed(apl.elapsed_sec));
                     self.agent_live_exec = Some(RunningExec {
                         command: apl.command,
                         started_at: started,
@@ -679,9 +688,7 @@ impl App {
                             .as_ref()
                             .filter(|r| r.command == pl.command)
                             .map(|r| r.started_at)
-                            .unwrap_or_else(|| {
-                                Instant::now() - Duration::from_secs_f64(pl.elapsed_sec.max(0.0))
-                            });
+                            .unwrap_or_else(|| started_instant_from_elapsed(pl.elapsed_sec));
                         self.running_exec = Some(RunningExec {
                             command: pl.command,
                             started_at: started,

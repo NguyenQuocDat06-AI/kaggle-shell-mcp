@@ -116,9 +116,8 @@ _DESTRUCTIVE_NON_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
     openWorldHint=True,
 )
 
-mcp = _MCPServerClass(
-    "kaggle-shell-mcp",
-    instructions=(
+_mcp_server_kwargs: dict[str, Any] = {
+    "instructions": (
         "Control up to 2 concurrent headless Kaggle GPU sessions (`slot='1'`, `slot='2'`), attach to "
         "running Kaggle Interactive Notebooks (`kaggle_attach`), or run offline Competition GPUs "
         "(`NvidiaL4x4`, `NvidiaRtxPro6000`). Check weekly GPU/TPU allowance first via `kaggle_quota` "
@@ -130,7 +129,17 @@ mcp = _MCPServerClass(
         "`kaggle_batch_run` + `kaggle_batch_logs` when competition hardware forces `enable_internet=False`. "
         "Call `kaggle_down` when finished to preserve weekly GPU quota (or safely detach an attached notebook)."
     ),
-)
+}
+try:
+    _mcp_init_sig = inspect.signature(_MCPServerClass.__init__)
+    if "version" in _mcp_init_sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in _mcp_init_sig.parameters.values()
+    ):
+        _mcp_server_kwargs["version"] = __version__
+except (TypeError, ValueError):
+    pass
+
+mcp = _MCPServerClass("kaggle-shell-mcp", **_mcp_server_kwargs)
 
 
 def _fmt(data: Any) -> str:
@@ -519,6 +528,9 @@ def _inspect_one_slot(
             "slot": s,
             "mode": active.mode,
             "attached": True,
+            "transport": active.transport,
+            "kernel_session_id": active.kernel_session_id,
+            "spec_hash": active.spec_hash,
             "accelerator": active.accelerator,
             "kernel_ref": active.kernel_ref,
             "kaggle_api_status": "ATTACHED",
@@ -541,6 +553,9 @@ def _inspect_one_slot(
         "slot": s,
         "mode": active.mode if active else "live",
         "attached": False,
+        "transport": active.transport if active else "",
+        "kernel_session_id": active.kernel_session_id if active else None,
+        "spec_hash": active.spec_hash if active else "",
         "accelerator": active.accelerator if active else None,
         "kernel_ref": ver_ref,
         "kaggle_api_status": kinfo["status"],
@@ -1295,7 +1310,7 @@ def kgsh_competition_submit(
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kgsh",
-        description="kgsh (kaggle-shell-mcp) — Multi-Slot Kaggle GPU TUI Cockpit, Shell & MCP Server",
+        description="kgsh (kaggle-shell-mcp) - Multi-Slot Kaggle GPU TUI Cockpit, Shell & MCP Server",
     )
     parser.add_argument("--version", action="version", version=f"kgsh {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)

@@ -896,3 +896,303 @@ def test_launch_workers_multi_signature_exposes_v12_params(
             "zero_secret": True,
         }
     ]
+
+
+def _make_direct_attach_stub(jupyter_url: str):
+    from kaggle_mcp import attach
+
+    def _fake_attach(link: str, slot: str = "1", force: bool = False, caller: str = "cli") -> dict:
+        assert link == jupyter_url
+        assert force is True
+        sess = ActiveSession(
+            session_id=f"direct_sid_{slot}",
+            worker_token="direct_tok_secret",
+            kernel_ref="attached://kkb-production.jupyter-proxy.kaggle.net",
+            tunnel_url=f"{jupyter_url}/proxy/8765",
+            slot=slot,
+            mode="live",
+            accelerator="CPU (Attached)",
+            status="ready",
+            attached=True,
+        )
+        save_active_session(sess, slot=slot)
+        return {
+            "slot": slot,
+            "attached": True,
+            "session_id": sess.session_id,
+            "endpoint": attach.redact_proxy_url(sess.tunnel_url),
+            "accelerator": "CPU (Attached)",
+            "gpus": [],
+            "uptime_sec": 1.0,
+        }
+
+    return _fake_attach
+
+
+def test_direct_transport_auto_seeds_missing_slug_via_quick_save(
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+
+    from kaggle_mcp import attach
+
+    jupyter_url = "https://kkb-production.jupyter-proxy.kaggle.net/k/77777/TOK_SEED_1/proxy"
+    save_reqs: list[object] = []
+    create_reqs: list[object] = []
+
+    class FakeKernelsClient:
+        def save_kernel(self, req: object) -> SimpleNamespace:
+            save_reqs.append(req)
+            return SimpleNamespace(error="", version_number=1)
+
+        def create_kernel_session(self, req: object) -> SimpleNamespace:
+            create_reqs.append(req)
+            assert len(save_reqs) == 1  # Seeded proactively BEFORE CreateKernelSession
+            return SimpleNamespace(
+                name="operations/op-seed-1",
+                done=True,
+                metadata={"kernelSessionId": 515151},
+                response={"jupyterUrl": jupyter_url},
+                error=None,
+            )
+
+    class FakeKaggleClient:
+        def __init__(self) -> None:
+            self.kernels = SimpleNamespace(kernels_api_client=FakeKernelsClient())
+            self.common = SimpleNamespace(operations_client=SimpleNamespace())
+
+        def __enter__(self) -> FakeKaggleClient:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class FakeApi:
+        def kernels_status(self, ref: str) -> SimpleNamespace:
+            raise RuntimeError(f"404 Client Error: NOT_FOUND for {ref}")
+
+        def build_kaggle_client(self) -> FakeKaggleClient:
+            return FakeKaggleClient()
+
+    monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s: FakeApi())
+    monkeypatch.setattr(attach, "attach_session", _make_direct_attach_stub(jupyter_url))
+
+    res = launcher.launch_worker(
+        sample_settings,
+        gpu=False,
+        accelerator="cpu",
+        slot="qa1",
+        transport="direct",
+    )
+
+    assert res["slot"] == "qa1"
+    assert res["transport"] == "direct"
+    assert res["kernel_ref"] == "alice/kaggle-mcp-worker-qa1"
+    assert res["kernel_session_id"] == 515151
+    assert len(create_reqs) == 1
+    assert len(save_reqs) == 1
+
+    sreq = save_reqs[0]
+    assert getattr(sreq, "slug", "") == "alice/kaggle-mcp-worker-qa1"
+    assert getattr(sreq, "new_title", "") == "kaggle-mcp-worker-qa1"
+    assert getattr(sreq, "kernel_type", "") == "notebook"
+    assert getattr(sreq, "language", "") == "python"
+    assert getattr(sreq, "is_private", False) is True
+    assert getattr(sreq, "enable_gpu", True) is False
+    assert getattr(sreq, "enable_tpu", True) is False
+    assert getattr(sreq, "enable_internet", False) is True
+    assert getattr(sreq, "machine_shape", "") == ""
+    assert getattr(sreq, "kernel_execution_type", None) == KernelExecutionType.QUICK_SAVE
+    assert json.loads(getattr(sreq, "text", "{}")) == {
+        "cells": [],
+        "metadata": {},
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+
+
+def test_direct_transport_skips_quick_save_when_slug_exists(
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kaggle_mcp import attach
+
+    jupyter_url = "https://kkb-production.jupyter-proxy.kaggle.net/k/88888/TOK_EXIST_1/proxy"
+    save_calls = [0]
+    create_calls = [0]
+
+    class FakeKernelsClient:
+        def save_kernel(self, _req: object) -> SimpleNamespace:
+            save_calls[0] += 1
+            raise AssertionError("save_kernel must NOT be called when kernel slug already exists")
+
+        def create_kernel_session(self, _req: object) -> SimpleNamespace:
+            create_calls[0] += 1
+            return SimpleNamespace(
+                name="operations/op-existing",
+                done=True,
+                metadata={"kernelSessionId": 616161},
+                response={"jupyterUrl": jupyter_url},
+                error=None,
+            )
+
+    class FakeKaggleClient:
+        def __init__(self) -> None:
+            self.kernels = SimpleNamespace(kernels_api_client=FakeKernelsClient())
+            self.common = SimpleNamespace(operations_client=SimpleNamespace())
+
+        def __enter__(self) -> FakeKaggleClient:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class FakeApi:
+        def kernels_status(self, _ref: str) -> SimpleNamespace:
+            return SimpleNamespace(status="COMPLETE", failure_message="")
+
+        def build_kaggle_client(self) -> FakeKaggleClient:
+            return FakeKaggleClient()
+
+    monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s: FakeApi())
+    monkeypatch.setattr(attach, "attach_session", _make_direct_attach_stub(jupyter_url))
+
+    res = launcher.launch_worker(
+        sample_settings,
+        gpu=False,
+        accelerator="cpu",
+        slot="1",
+        transport="direct",
+    )
+    assert res["kernel_session_id"] == 616161
+    assert save_calls[0] == 0
+    assert create_calls[0] == 1
+
+
+def test_direct_transport_403_fallback_seeds_once_retries_once_and_redacts_errors(
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+
+    from kaggle_mcp import attach
+
+    class FakeHttp403Error(Exception):
+        def __init__(self, message: str, body: str) -> None:
+            super().__init__(message)
+            self.response = SimpleNamespace(status_code=403, reason="Forbidden", text=body)
+
+    rpc_403_body = json.dumps(
+        {
+            "error": {
+                "code": 403,
+                "message": "Permission 'kernelSessions.create' was denied",
+                "status": "PERMISSION_DENIED",
+            }
+        }
+    )
+    leaky_err_str = (
+        "403 Client Error: Forbidden for url: "
+        "https://api.kaggle.com/v1/kernels.KernelsApiService/CreateKernelSession?token=KGAT_secret_leak_999"
+    )
+    jupyter_url = "https://kkb-production.jupyter-proxy.kaggle.net/k/99999/TOK_RETRY_1/proxy"
+
+    # Case 1: First CreateKernelSession fails with 403 -> seeds once -> retries once -> succeeds
+    save_reqs: list[object] = []
+    create_calls = [0]
+
+    class RecoveringKernelsClient:
+        def save_kernel(self, req: object) -> SimpleNamespace:
+            save_reqs.append(req)
+            return SimpleNamespace(error="", version_number=1)
+
+        def create_kernel_session(self, _req: object) -> SimpleNamespace:
+            create_calls[0] += 1
+            if create_calls[0] == 1:
+                raise FakeHttp403Error(leaky_err_str, rpc_403_body)
+            return SimpleNamespace(
+                name="operations/op-recovered",
+                done=True,
+                metadata={"kernelSessionId": 717171},
+                response={"jupyterUrl": jupyter_url},
+                error=None,
+            )
+
+    class _ClientCtx:
+        def __init__(self, kernels_client: object) -> None:
+            self.kernels = SimpleNamespace(kernels_api_client=kernels_client)
+            self.common = SimpleNamespace(operations_client=SimpleNamespace())
+
+        def __enter__(self) -> _ClientCtx:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    class RecoveringApi:
+        def kernels_status(self, _ref: str) -> SimpleNamespace:
+            # Simulate unknown/transient status so proactive check doesn't trigger
+            raise RuntimeError("503 Service Unavailable")
+
+        def build_kaggle_client(self) -> _ClientCtx:
+            return _ClientCtx(RecoveringKernelsClient())
+
+    monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s: RecoveringApi())
+    monkeypatch.setattr(attach, "attach_session", _make_direct_attach_stub(jupyter_url))
+
+    res = launcher.launch_worker(
+        sample_settings,
+        gpu=False,
+        accelerator="cpu",
+        slot="qa2",
+        transport="direct",
+    )
+    assert res["kernel_session_id"] == 717171
+    assert create_calls[0] == 2
+    assert len(save_reqs) == 1
+    assert getattr(save_reqs[0], "kernel_execution_type", None) == KernelExecutionType.QUICK_SAVE
+    assert getattr(save_reqs[0], "enable_gpu", True) is False
+    assert getattr(save_reqs[0], "is_private", False) is True
+
+    # Case 2: Persistent 403 seeds ONCE, retries ONCE, never loops, includes API detail, redacts URL/tokens
+    save_reqs_2: list[object] = []
+    create_calls_2 = [0]
+
+    class Always403KernelsClient:
+        def save_kernel(self, req: object) -> SimpleNamespace:
+            save_reqs_2.append(req)
+            return SimpleNamespace(error="", version_number=1)
+
+        def create_kernel_session(self, _req: object) -> SimpleNamespace:
+            create_calls_2[0] += 1
+            raise FakeHttp403Error(leaky_err_str, rpc_403_body)
+
+    class Always403Api:
+        def kernels_status(self, _ref: str) -> SimpleNamespace:
+            raise RuntimeError("503 Service Unavailable")
+
+        def build_kaggle_client(self) -> _ClientCtx:
+            return _ClientCtx(Always403KernelsClient())
+
+    monkeypatch.setattr(launcher, "get_kaggle_api", lambda _s: Always403Api())
+    with pytest.raises(RuntimeError) as exc_info:
+        launcher.launch_worker(
+            sample_settings,
+            gpu=False,
+            accelerator="cpu",
+            slot="qa3",
+            transport="direct",
+        )
+    err_msg = str(exc_info.value)
+    assert len(save_reqs_2) == 1
+    assert create_calls_2[0] == 2
+    assert "HTTP 403" in err_msg
+    assert "PERMISSION_DENIED" in err_msg
+    assert "Permission 'kernelSessions.create' was denied" in err_msg
+    assert "https://" not in err_msg
+    assert "api.kaggle.com" not in err_msg
+    assert "KGAT_secret_leak_999" not in err_msg

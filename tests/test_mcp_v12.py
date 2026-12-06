@@ -952,3 +952,99 @@ def test_mcp_resource_and_prompt_decorators_are_v1_fastmcp_compatible() -> None:
 
     assert resource_count == 3
     assert prompt_count == 3
+
+
+def test_kaggle_status_exposes_transport_session_id_and_spec_hash_with_redacted_endpoint(
+    isolated_state_dir: Path,
+    sample_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(server, "_load_settings_for_slot", lambda _s: sample_settings)
+    monkeypatch.setattr(server, "get_kaggle_api", lambda _s: SimpleNamespace())
+    monkeypatch.setattr(
+        server,
+        "get_kernel_status",
+        lambda _api, _ref: {"status": "NOT_CREATED_YET", "failure_message": ""},
+    )
+
+    # 1. Absent session -> defaults ("", None, "") while preserving backward-compatible keys
+    empty_status = json.loads(server.kaggle_status(slot="1"))
+    assert empty_status["slot"] == "1"
+    assert empty_status["attached"] is False
+    assert empty_status["transport"] == ""
+    assert empty_status["kernel_session_id"] is None
+    assert empty_status["spec_hash"] == ""
+    assert empty_status["local_session_id"] is None
+
+    # 2. Attached direct session -> top-level transport, kernel_session_id, spec_hash + redacted endpoint
+    secret_tok = "RAW_DIRECT_PROXY_TOKEN_999"
+    save_active_session(
+        ActiveSession(
+            session_id="sess_direct_qa1",
+            worker_token="wtok_secret_qa1",
+            kernel_ref="alice/kaggle-mcp-worker-qa1",
+            tunnel_url=f"https://kkb-production.jupyter-proxy.kaggle.net/k/378968385/{secret_tok}/proxy/proxy/8765",
+            slot="qa1",
+            mode="live",
+            accelerator="CPU (Attached)",
+            status="ready",
+            attached=True,
+            transport="direct",
+            kernel_session_id=378968385,
+            spec_hash="a1b2c3d4e5f6",
+        ),
+        slot="qa1",
+    )
+    monkeypatch.setattr(WorkerClient, "status", lambda self: {"ok": True, "uptime_sec": 12.5})
+
+    direct_raw = server.kaggle_status(slot="qa1")
+    assert secret_tok not in direct_raw
+    assert "wtok_secret_qa1" not in direct_raw
+    direct_status = json.loads(direct_raw)
+    assert direct_status["attached"] is True
+    assert direct_status["transport"] == "direct"
+    assert direct_status["kernel_session_id"] == 378968385
+    assert direct_status["spec_hash"] == "a1b2c3d4e5f6"
+    assert "***" in direct_status["endpoint"]
+    assert direct_status["worker_live"]["ok"] is True
+
+    # 3. Non-attached managed session (e.g. cloudflare) -> exposes transport, kernel_session_id=None, spec_hash
+    save_active_session(
+        ActiveSession(
+            session_id="sess_cf_2",
+            worker_token="wtok_cf_2",
+            kernel_ref="alice/kaggle-mcp-worker-2",
+            tunnel_url="https://cf.trycloudflare.com",
+            slot="2",
+            mode="live",
+            accelerator="NvidiaTeslaT4",
+            status="ready",
+            attached=False,
+            transport="cloudflare",
+            kernel_session_id=None,
+            spec_hash="deadbeef1234",
+        ),
+        slot="2",
+    )
+    monkeypatch.setattr(
+        server,
+        "get_kernel_status",
+        lambda _api, _ref: {"status": "RUNNING", "failure_message": ""},
+    )
+    cf_status = json.loads(server.kaggle_status(slot="2"))
+    assert cf_status["attached"] is False
+    assert cf_status["transport"] == "cloudflare"
+    assert cf_status["kernel_session_id"] is None
+    assert cf_status["spec_hash"] == "deadbeef1234"
+
+
+def test_cli_help_is_cp437_safe_and_mcp_server_sets_version() -> None:
+    from kaggle_mcp import __version__
+
+    help_text = server._build_cli_parser().format_help()
+    help_text.encode("cp437")
+    assert "\u2014" not in help_text
+
+    # Under mcp v2 (MCPServer), version is forwarded into server metadata
+    if hasattr(server.mcp, "_mcp_server") and hasattr(server.mcp._mcp_server, "version"):
+        assert server.mcp._mcp_server.version == __version__

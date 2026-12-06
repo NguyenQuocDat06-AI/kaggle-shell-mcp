@@ -6,6 +6,7 @@ import base64
 import contextlib
 import json
 import random
+import re
 import secrets
 import shutil
 import sys
@@ -41,6 +42,12 @@ TERMINAL_KERNEL_STATUSES = {
 }
 VALID_TRANSPORTS = frozenset({"auto", "direct", "cloudflare", "tailscale", "iroh"})
 MAX_QUEUE_RETRIES = 3
+_EMPTY_NOTEBOOK_JSON = json.dumps(
+    {"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5},
+    separators=(",", ":"),
+)
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_KGAT_RE = re.compile(r"KGAT_[A-Za-z0-9_\-]+")
 
 
 def resolve_transport(transport: str | None, settings: Settings) -> str:
@@ -480,6 +487,138 @@ def _emit_progress(
         progress_cb(progress, total, message)
 
 
+def _sanitize_api_error_text(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Redact proxy URLs, raw HTTP URLs, and KGAT tokens from an API error fragment."""
+    cleaned = redact_proxy_url(str(text or ""), extra_secrets=extra_secrets)
+    cleaned = _KGAT_RE.sub("***REDACTED***", cleaned)
+    cleaned = _URL_RE.sub("[redacted-url]", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > 300:
+        cleaned = cleaned[:297] + "..."
+    return cleaned
+
+
+def _format_direct_api_error(
+    exc: Exception,
+    *,
+    action: str = "create_kernel_session",
+    extra_secrets: tuple[str, ...] = (),
+) -> str:
+    """Build a concise, redacted error summary from a Kaggle SDK / HTTP exception."""
+    codes, statuses, messages, _combined = _parse_nested_rpc_error(exc)
+    resp = getattr(exc, "response", None)
+    http_status = getattr(resp, "status_code", None)
+    reason = str(getattr(resp, "reason", "") or "").strip()
+
+    tags: list[str] = []
+    if http_status is not None:
+        tags.append(f"HTTP {http_status}")
+    elif codes:
+        tags.append(f"code {codes[0]}")
+    if statuses:
+        tags.append(statuses[0])
+
+    # Prefer the innermost human-readable RPC message (skipping raw JSON wrappers)
+    detail = ""
+    for msg in reversed(messages):
+        if not msg.startswith(("{", "[")):
+            detail = msg
+            break
+    if not detail and messages:
+        detail = messages[-1]
+    if not detail:
+        detail = reason or str(exc)
+
+    safe_detail = _sanitize_api_error_text(detail, extra_secrets=extra_secrets)
+    prefix = f"Kaggle {action} failed"
+    if tags:
+        prefix += f" ({' '.join(tags)})"
+    if safe_detail:
+        return f"{prefix}: {safe_detail}"
+    return prefix
+
+
+def _is_create_session_seedable_error(exc: Exception) -> bool:
+    """Return True if a CreateKernelSession error indicates a missing/unseeded kernel slug (403/404)."""
+    codes, statuses, _messages, combined = _parse_nested_rpc_error(exc)
+    resp = getattr(exc, "response", None)
+    http_status = getattr(resp, "status_code", None)
+    low = combined.lower()
+    if http_status in (403, 404) or 403 in codes or 404 in codes or 7 in codes or 5 in codes:
+        return True
+    if "PERMISSION_DENIED" in statuses or "NOT_FOUND" in statuses:
+        return True
+    if "403" in combined or "404" in combined:
+        return True
+    if "kernelsessions.create" in low and "denied" in low:
+        return True
+    return "permission_denied" in low or "not_found" in low or "not found" in low
+
+
+def _ensure_direct_kernel_placeholder(
+    api: Any,
+    settings: Settings,
+    *,
+    slug: str,
+    title: str,
+    kernel_ref: str,
+    force_seed: bool = False,
+    kaggle_client: Any = None,
+) -> bool:
+    """Ensure a private zero-GPU placeholder notebook exists for `kernel_ref` via QUICK_SAVE.
+
+    Returns True if a placeholder was newly seeded via `save_kernel(QUICK_SAVE)`, or False if
+    the kernel already existed (or status could not be proven missing when `force_seed=False`).
+    """
+    base_ref = strip_kernel_version(kernel_ref or slug)
+    if not force_seed:
+        kinfo = get_kernel_status(api, base_ref)
+        if kinfo.get("status") != "NOT_CREATED_YET":
+            return False
+
+    # Safety guard: only auto-seed managed worker kernels owned by this user
+    if not settings.is_ephemeral_managed_kernel(base_ref):
+        return False
+
+    from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest
+    from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+
+    clean_title = (title or slug or "").strip()
+    if "/" in clean_title:
+        clean_title = clean_title.split("/", 1)[1]
+    if len(clean_title) < 5:
+        clean_title = base_ref.split("/", 1)[1] if "/" in base_ref else "kaggle-mcp-worker"
+
+    save_req = ApiSaveKernelRequest()
+    save_req.slug = base_ref
+    save_req.new_title = clean_title
+    save_req.text = _EMPTY_NOTEBOOK_JSON
+    save_req.language = "python"
+    save_req.kernel_type = "notebook"
+    save_req.is_private = True
+    save_req.enable_gpu = False
+    save_req.enable_tpu = False
+    save_req.enable_internet = True
+    save_req.kernel_execution_type = KernelExecutionType.QUICK_SAVE
+
+    try:
+        if kaggle_client is not None:
+            with protect_stdout():
+                save_resp = kaggle_client.kernels.kernels_api_client.save_kernel(save_req)
+        else:
+            with protect_stdout(), api.build_kaggle_client() as kaggle:
+                save_resp = kaggle.kernels.kernels_api_client.save_kernel(save_req)
+    except Exception as exc:
+        raise RuntimeError(_format_direct_api_error(exc, action="save_kernel")) from None
+
+    save_err = getattr(save_resp, "error", None)
+    if save_err:
+        raise RuntimeError(
+            f"Kaggle save_kernel failed for {base_ref}: {_sanitize_api_error_text(str(save_err))}"
+        )
+    return True
+
+
 def _launch_direct_worker(
     settings: Settings,
     *,
@@ -495,6 +634,7 @@ def _launch_direct_worker(
     progress_cb: Callable[[float, float | None, str], None] | None,
 ) -> dict[str, Any]:
     """Boot a fast (~12s) interactive Kaggle Kernel Session via kagglesdk and attach to its Jupyter Proxy."""
+    kernel_slug = settings.kernel_slug_for_slot(s, mode="live")
     kernel_ref = settings.kernel_ref_for_slot(s, mode="live")
     ds_list = normalize_str_list(mount_datasets)
     comp_list = normalize_str_list(competition)
@@ -583,6 +723,23 @@ def _launch_direct_worker(
     deadline = wait_start + total_wait
 
     try:
+        seeded_placeholder = False
+        if _ensure_direct_kernel_placeholder(
+            api,
+            settings,
+            slug=kernel_slug,
+            title=kernel_slug,
+            kernel_ref=kernel_ref,
+            force_seed=False,
+        ):
+            seeded_placeholder = True
+            _emit_progress(
+                progress_cb,
+                8.0,
+                100.0,
+                f"[slot={s}] Seeded private placeholder notebook {kernel_ref} via QUICK_SAVE (0 GPU)",
+            )
+
         _emit_progress(
             progress_cb,
             10.0,
@@ -597,7 +754,39 @@ def _launch_direct_worker(
         )
 
         with protect_stdout(), api.build_kaggle_client() as kaggle:
-            op = kaggle.kernels.kernels_api_client.create_kernel_session(req)
+            try:
+                op = kaggle.kernels.kernels_api_client.create_kernel_session(req)
+            except Exception as create_exc:
+                if not seeded_placeholder and _is_create_session_seedable_error(create_exc):
+                    _emit_progress(
+                        progress_cb,
+                        12.0,
+                        100.0,
+                        f"[slot={s}] Direct session returned 403/404; seeding placeholder {kernel_ref} via QUICK_SAVE and retrying once",
+                    )
+                    seeded_placeholder = _ensure_direct_kernel_placeholder(
+                        api,
+                        settings,
+                        slug=kernel_slug,
+                        title=kernel_slug,
+                        kernel_ref=kernel_ref,
+                        force_seed=True,
+                        kaggle_client=kaggle,
+                    )
+                    if not seeded_placeholder:
+                        raise RuntimeError(
+                            _format_direct_api_error(create_exc, action="create_kernel_session")
+                        ) from None
+                    try:
+                        op = kaggle.kernels.kernels_api_client.create_kernel_session(req)
+                    except Exception as retry_exc:
+                        raise RuntimeError(
+                            _format_direct_api_error(retry_exc, action="create_kernel_session")
+                        ) from None
+                else:
+                    raise RuntimeError(
+                        _format_direct_api_error(create_exc, action="create_kernel_session")
+                    ) from None
             raw_ksid = _extract_op_field(getattr(op, "metadata", None), "kernelSessionId", "kernel_session_id")
             if raw_ksid is not None:
                 kernel_session_id = int(raw_ksid)
@@ -709,10 +898,11 @@ def _launch_direct_worker(
         if kernel_session_id is not None:
             with contextlib.suppress(Exception):
                 _cancel_kernel_session_api(api, kernel_session_id)
-        safe_msg = redact_proxy_url(
-            str(exc),
-            extra_secrets=(jupyter_url,) if jupyter_url else (),
-        )
+        extra_sec = (jupyter_url,) if jupyter_url else ()
+        if getattr(exc, "response", None) is not None:
+            safe_msg = _format_direct_api_error(exc, action="direct_session", extra_secrets=extra_sec)
+        else:
+            safe_msg = _KGAT_RE.sub("***REDACTED***", redact_proxy_url(str(exc), extra_secrets=extra_sec))
         record_local_activity(
             s,
             "mcp",

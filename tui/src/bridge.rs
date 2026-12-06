@@ -178,6 +178,7 @@ enum DaemonCallOutcome {
 impl PythonBridge {
     pub fn discover(override_python: Option<String>) -> Self {
         let repo = find_repo_root();
+        let default_py = if cfg!(windows) { "python" } else { "python3" };
         let python_exe = if let Some(p) = override_python.filter(|s| !s.trim().is_empty()) {
             p
         } else if let Some(ref root) = repo {
@@ -188,10 +189,10 @@ impl PythonBridge {
             } else if posix.is_file() {
                 posix.to_string_lossy().to_string()
             } else {
-                "python".to_string()
+                default_py.to_string()
             }
         } else {
-            "python".to_string()
+            default_py.to_string()
         };
         Self {
             python_exe,

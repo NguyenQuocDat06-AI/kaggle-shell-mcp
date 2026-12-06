@@ -1197,7 +1197,21 @@ if len(sys.argv) > 1 and sys.argv[1] == "--daemon":
         )
         .unwrap();
 
-        let py = PythonBridge::discover(None).python_exe;
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("tui parent is repo root")
+            .to_path_buf();
+        let win_py = repo.join(".venv").join("Scripts").join("python.exe");
+        let posix_py = repo.join(".venv").join("bin").join("python");
+        let py = if win_py.is_file() {
+            win_py.to_string_lossy().to_string()
+        } else if posix_py.is_file() {
+            posix_py.to_string_lossy().to_string()
+        } else if cfg!(windows) {
+            "python".to_string()
+        } else {
+            "python3".to_string()
+        };
         let bridge = PythonBridge::with_custom_args(
             py,
             None,
@@ -1637,6 +1651,14 @@ if len(sys.argv) > 1 and sys.argv[1] == "--daemon":
         assert!(jobs_screen.contains("cgroup OOM"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_started_instant_from_elapsed_handles_non_finite_and_huge_values() {
+        for edge in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -10.0, 1e300, 1e12, 0.0, 1.5] {
+            let started = started_instant_from_elapsed(edge);
+            assert!(started <= Instant::now());
+        }
     }
 
 
